@@ -20,7 +20,7 @@
     "react": "19.2.4",
     "react-dom": "19.2.4",
     "tsx": "^4.21.0",
-    "twilio": "^6.0.0"
+    "twilio": "^6.3.1"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
