@@ -3,7 +3,11 @@
  * Run with `pnpm test`. Exits non-zero on any failure.
  */
 
-import { getPolicyContractId, usdcToStroops } from "./policy-contract";
+import {
+  getPolicyContractId,
+  parsePolicySendOutcome,
+  usdcToStroops,
+} from "./policy-contract";
 import { stellarRpcUrl, usdcSacAddress } from "./network";
 
 const SAMPLE_CONTRACT =
@@ -105,6 +109,21 @@ const CHECKS: Check[] = [
       withEnv({ STELLAR_NETWORK: "TESTNET", STELLAR_USDC_SAC_ADDRESS: undefined }, () =>
         usdcSacAddress().startsWith("CBIEL"),
       ),
+  ],
+  [
+    "parsePolicySendOutcome decodes tuple Held(u64)",
+    () => {
+      const out = parsePolicySendOutcome(["Held", BigInt(42)]);
+      return out.kind === "held" && out.holdId === "42";
+    },
+  ],
+  [
+    "parsePolicySendOutcome decodes object hold_id and Executed",
+    () => {
+      const held = parsePolicySendOutcome({ hold_id: BigInt(7) });
+      const exec = parsePolicySendOutcome(["Executed"]);
+      return held.kind === "held" && held.holdId === "7" && exec.kind === "executed";
+    },
   ],
 ];
 

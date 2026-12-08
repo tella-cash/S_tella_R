@@ -8,6 +8,7 @@ import { buildSignedPayment, submitSignedPayment } from "@/lib/wallet/stellar";
 import {
   getPolicyContractId,
   invokePolicySendOrHold,
+  PolicyContractRejectedError,
 } from "@/lib/wallet/policy-contract";
 import { TransactionFailedError } from "@stellar/stellar-sdk";
 import { gateSpend } from "@/lib/users/wallet-gate";
@@ -267,8 +268,23 @@ export function recipientLabelFor(p: SendPayload): string {
 }
 
 export type TransferOutcome =
-  | { ok: true; transactionId: string }
+  | {
+      ok: true;
+      transactionId: string;
+      holdId?: string | null;
+      route?: "policy_contract" | "classic";
+    }
   | { ok: false; reason: "failed" | "unknown" };
+
+export interface PerformTransferDeps {
+  getPolicyContractId?: typeof getPolicyContractId;
+  invokePolicySendOrHold?: typeof invokePolicySendOrHold;
+  buildSignedPayment?: typeof buildSignedPayment;
+  attachStellarTxXdr?: typeof attachStellarTxXdr;
+  submitSignedPayment?: typeof submitSignedPayment;
+  completeStellarSend?: typeof completeStellarSend;
+  raiseAlert?: typeof raiseAlert;
+}
 
 /**
  * Hand one transfer to Stellar and classify what came back.
@@ -285,44 +301,64 @@ export type TransferOutcome =
  * OUTCOME in different tables with different rules, so each caller keeps
  * that bookkeeping and shares only the part that must not diverge.
  */
-export async function performTransfer({
-  userId,
-  sendId,
-  fromAddress,
-  secretCiphertext,
-  transactionRowId,
-  payload,
-}: {
-  userId: string;
-  sendId: string;
-  fromAddress: string;
-  secretCiphertext: string;
-  /** The tella_transactions row reserveSend already created for this send. */
-  transactionRowId: string;
-  payload: SendPayload;
-}): Promise<TransferOutcome> {
+export async function performTransfer(
+  {
+    userId,
+    sendId,
+    fromAddress,
+    secretCiphertext,
+    transactionRowId,
+    payload,
+  }: {
+    userId: string;
+    sendId: string;
+    fromAddress: string;
+    secretCiphertext: string;
+    /** The tella_transactions row reserveSend already created for this send. */
+    transactionRowId: string;
+    payload: SendPayload;
+  },
+  deps: PerformTransferDeps = {},
+): Promise<TransferOutcome> {
+  const resolvePolicyContractId = deps.getPolicyContractId ?? getPolicyContractId;
+  const invokePolicy = deps.invokePolicySendOrHold ?? invokePolicySendOrHold;
+  const buildPayment = deps.buildSignedPayment ?? buildSignedPayment;
+  const attachXdr = deps.attachStellarTxXdr ?? attachStellarTxXdr;
+  const submitPayment = deps.submitSignedPayment ?? submitSignedPayment;
+  const completeSend = deps.completeStellarSend ?? completeStellarSend;
+  const alert = deps.raiseAlert ?? raiseAlert;
+
   try {
-    // When STELLAR_USE_POLICY_CONTRACT=true and a deployed tella-policy
-    // contract ID is present in env or .deployments/<network>.json, route
-    // execution through the on-chain Soroban spend-policy & timelock contract.
-    if (
-      process.env.STELLAR_USE_POLICY_CONTRACT === "true" &&
-      getPolicyContractId()
-    ) {
-      const result = await invokePolicySendOrHold({
+    // When a deployed tella-policy C... contract ID is available (and not
+    // explicitly disabled via STELLAR_USE_POLICY_CONTRACT=false), route
+    // confirmed transfers through the on-chain Soroban spend-policy & timelock
+    // contract and record any returned on-chain hold_id + txHash.
+    const policyContractId =
+      process.env.STELLAR_USE_POLICY_CONTRACT === "false"
+        ? null
+        : resolvePolicyContractId();
+
+    if (policyContractId) {
+      const result = await invokePolicy({
         ownerAddress: fromAddress,
         secretCiphertext,
         toAddress: payload.recipientAddress,
         amountUsdc: payload.amount,
       });
-      await completeStellarSend(transactionRowId, {
+      const holdId = result.holdId ?? null;
+      await completeSend(transactionRowId, {
         txHash: result.txHash,
-        operationId: result.txHash,
+        operationId: holdId ? `policy-hold:${holdId}:${result.txHash}` : result.txHash,
       });
-      return { ok: true, transactionId: result.txHash };
+      return {
+        ok: true,
+        transactionId: result.txHash,
+        holdId,
+        route: "policy_contract",
+      };
     }
 
-    const xdr = await buildSignedPayment({
+    const xdr = await buildPayment({
       fromAddress,
       secretCiphertext,
       toAddress: payload.recipientAddress,
@@ -333,21 +369,26 @@ export async function performTransfer({
     // this is what lets a crash between building and submitting retry with
     // the identical signed envelope instead of rebuilding one against a
     // sequence number that may have already advanced.
-    await attachStellarTxXdr(transactionRowId, xdr);
+    await attachXdr(transactionRowId, xdr);
 
-    const result = await submitSignedPayment(xdr);
-    await completeStellarSend(transactionRowId, {
+    const result = await submitPayment(xdr);
+    await completeSend(transactionRowId, {
       txHash: result.txHash,
       operationId: result.operationId,
     });
-    return { ok: true, transactionId: result.txHash };
+    return {
+      ok: true,
+      transactionId: result.txHash,
+      holdId: null,
+      route: "classic",
+    };
   } catch (err) {
     const ambiguous = isAmbiguousFailure(err);
     console.error("[send] transfer failed", { userId, sendId, ambiguous, err });
 
     if (ambiguous) {
       // Needs a person: only Horizon/stellar.expert can say whether this landed.
-      raiseAlert({
+      alert({
         kind: "transfer_unknown",
         message: `A transfer's outcome is unknown and needs reconciling against Horizon. Send ${sendId}.`,
         context: { sendId, amount: payload.amount },
@@ -360,21 +401,25 @@ export async function performTransfer({
 }
 
 /**
- * Did Horizon give a definitive verdict on this transaction, or did we never
- * hear back one way or the other?
+ * Did Horizon or Stellar RPC give a definitive verdict on this transaction,
+ * or did we never hear back one way or the other?
  *
  * `TransactionFailedError` (HTTP 400, carrying `extras.result_codes`) is
  * Horizon relaying a real answer from stellar-core: the transaction was
  * evaluated and rejected, for a reason core can name (`op_underfunded`,
- * `tx_bad_seq`, ...). That's a definite rejection — nothing is left in doubt.
+ * `tx_bad_seq`, ...). `PolicyContractRejectedError` is Stellar RPC reporting
+ * a definite contract-level failure. Neither leaves the outcome in doubt.
  *
- * Everything else — Horizon's own 5xx, a 429, a timeout, a dropped
- * connection — means no verdict ever arrived. The transaction may still have
- * reached stellar-core and applied to a ledger; the caller just never heard
- * back, so it must not be reported as a failure.
+ * Everything else — Horizon/RPC 5xx, a 429, a timeout, a dropped connection
+ * — means no verdict ever arrived. The transaction may still have reached
+ * stellar-core and applied to a ledger; the caller just never heard back,
+ * so it must not be reported as a failure.
  */
 export function isAmbiguousFailure(err: unknown): boolean {
-  return !(err instanceof TransactionFailedError);
+  return !(
+    err instanceof TransactionFailedError ||
+    err instanceof PolicyContractRejectedError
+  );
 }
 
 /**
