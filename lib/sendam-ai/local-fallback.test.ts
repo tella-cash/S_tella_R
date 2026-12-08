@@ -46,6 +46,17 @@ const CHECKS: Check[] = [
     },
   ],
   [
+    "parses transfer to Telegram @username",
+    () => {
+      const out = localDecodeFallback("send 5 usdc to @vinci00001");
+      return (
+        out.intent === "SEND" &&
+        out.amount === "5" &&
+        out.recipient === "@vinci00001"
+      );
+    },
+  ],
+  [
     "refuses ambiguous prose recipient on full send (keeps guided flow safe)",
     () => {
       const out = localDecodeFallback("send 50 usdc to my landlord for rent");

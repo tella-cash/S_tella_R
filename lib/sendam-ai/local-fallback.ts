@@ -42,6 +42,7 @@ const PARTIAL_SEND_PATTERN =
   /^(?:please\s+)?(?:send|pay|transfer)(?:\s+\$?(\d+(?:\.\d{1,6})?))?(?:\s*(?:usdc|usd|dollars?))?(?:\s+to\s+(.+?))?\s*$/i;
 
 const SINGLE_WORD_LABEL = /^[a-z][a-z'’-]{0,31}$/i;
+const TELEGRAM_HANDLE = /^@[a-z0-9_]{3,32}$/i;
 
 function makeIntent(
   intent: SendamIntent,
@@ -70,6 +71,7 @@ export function localDecodeFallback(text: string): DecodedIntent {
       Number.isFinite(amount) &&
       amount > 0 &&
       (isStellarAddress(recipient) ||
+        TELEGRAM_HANDLE.test(recipient) ||
         Boolean(normalizePhone(recipient)) ||
         SINGLE_WORD_LABEL.test(recipient))
     ) {
@@ -95,6 +97,7 @@ export function localDecodeFallback(text: string): DecodedIntent {
     const safeRecipient =
       recipient &&
       (isStellarAddress(recipient) ||
+        TELEGRAM_HANDLE.test(recipient) ||
         Boolean(normalizePhone(recipient)) ||
         SINGLE_WORD_LABEL.test(recipient))
         ? recipient

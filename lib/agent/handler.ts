@@ -8,6 +8,7 @@ import type {
 import {
   completeOnboarding,
   findUserByWhatsApp,
+  findUserByTelegramUsername,
 } from "@/lib/users/repository";
 import {
   getActivePending,
@@ -1043,7 +1044,7 @@ async function advanceSendFlow({
         reply: [
           `"${classified.typed}" doesn't look like a complete phone number.`,
           "",
-          "Include the country code, like +234 801 234 5678 — or send a 0x wallet address, or a name you've saved.",
+          "Include the country code, like +234 801 234 5678 — or send a Stellar wallet address starting with G, a Telegram @username, or a name you've saved.",
         ].join("\n"),
       };
     }
@@ -1097,8 +1098,8 @@ async function advanceSendFlow({
   const choices = beneficiaryChoices(saved);
   return {
     reply: known
-      ? recipientPromptWithAmount(known, choices.length > 0)
-      : recipientPrompt(choices.length > 0),
+      ? recipientPromptWithAmount(known, choices.length > 0, origin)
+      : recipientPrompt(choices.length > 0, origin),
     ...(choices.length > 0 ? { choices } : {}),
   };
 }
@@ -1229,7 +1230,7 @@ async function handleSendFlowResponse({
     return {
       reply: carried.recipient
         ? amountRetryPrompt(carried.recipient)
-        : recipientPrompt(false),
+        : recipientPrompt(false, origin),
     };
   }
 
@@ -1294,6 +1295,34 @@ async function startSendFlow({
       return { reply: "That's your own address — can't send to yourself." };
     }
     recipientAddress = intent.recipient.address;
+  } else if (intent.recipient.kind === "telegram_username") {
+    const handle = `@${intent.recipient.username}`;
+    const recipient = await findUserByTelegramUsername(intent.recipient.username);
+
+    if (!recipient) {
+      return {
+        reply: [
+          `${handle} isn't on tella yet 👀`,
+          "",
+          "Ask them to start @TellaStellarBot first, or send directly to their Stellar wallet address:",
+          '• "send 5 usdc to G..."',
+        ].join("\n"),
+      };
+    }
+
+    if (recipient.id === user.id) {
+      return { reply: "That's your own Telegram username — can't send to yourself." };
+    }
+
+    if (!gateWalletReady(recipient).ok || !recipient.wallet_address) {
+      return {
+        reply: `${recipient.profile_name ?? handle} hasn't finished setting up their wallet yet. Try again in a moment.`,
+      };
+    }
+
+    recipientAddress = recipient.wallet_address;
+    recipientName = recipient.profile_name ?? handle;
+    recipientUserId = recipient.id;
   } else if (intent.recipient.kind === "phone") {
     const recipient = await findUserByWhatsApp(intent.recipient.whatsappNumber);
 
@@ -1303,7 +1332,7 @@ async function startSendFlow({
           "That number isn't on tella yet 👀",
           "",
           "I can only send to tella users by phone number for now. If you have their wallet address, you can send to that directly:",
-          '• "send 5 usdc to 0x..."',
+          '• "send 5 usdc to G..."',
         ].join("\n"),
       };
     }

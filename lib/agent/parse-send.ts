@@ -10,6 +10,7 @@ export interface ParsedSendIntent {
   token: "USDC";
   recipient:
     | { kind: "phone"; whatsappNumber: string }
+    | { kind: "telegram_username"; username: string }
     | { kind: "address"; address: string }
     | { kind: "label"; label: string }
     /**
@@ -21,6 +22,9 @@ export interface ParsedSendIntent {
      */
     | { kind: "invalid_phone"; typed: string };
 }
+
+/** Telegram @username (3–32 alphanumeric/underscore chars). */
+const TELEGRAM_USERNAME_PATTERN = /^@([a-zA-Z0-9_]{3,32})$/;
 
 /**
  * Digits and phone punctuation, and enough of them to be a phone number
@@ -53,6 +57,11 @@ export function classifyRecipient(raw: string): ParsedSendIntent["recipient"] {
   // would corrupt a valid address into an invalid or a different one.
   if (isStellarAddress(trimmed)) {
     return { kind: "address", address: trimmed };
+  }
+
+  const tgMatch = TELEGRAM_USERNAME_PATTERN.exec(trimmed);
+  if (tgMatch) {
+    return { kind: "telegram_username", username: tgMatch[1].toLowerCase() };
   }
 
   const normalized = normalizePhone(trimmed);

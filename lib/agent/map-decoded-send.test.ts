@@ -50,6 +50,14 @@ const CASES: Array<[DecodedIntent, unknown]> = [
     { ...base, amount: "5", recipient: "Chidi 2" },
     { amount: "5", token: "USDC", recipient: { kind: "label", label: "Chidi 2" } },
   ],
+  [
+    { ...base, amount: "5", recipient: "@Vinci00001" },
+    {
+      amount: "5",
+      token: "USDC",
+      recipient: { kind: "telegram_username", username: "vinci00001" },
+    },
+  ],
   [{ ...base, amount: null, recipient: "Chidi" }, null],
   [{ ...base, amount: "0", recipient: "Chidi" }, null],
   [{ ...base, amount: "-5", recipient: "Chidi" }, null],

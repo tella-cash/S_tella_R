@@ -117,6 +117,20 @@ export async function findOrCreateTelegramUser({
   if (existingChannel?.verified_at) {
     const existingUser = await findUserById(existingChannel.user_id);
     if (existingUser) {
+      const normalizedHandle = displayName?.trim().replace(/^@/, "") || null;
+      if (normalizedHandle && existingChannel.display_name !== normalizedHandle) {
+        try {
+          await upsertChannel({
+            userId: existingUser.id,
+            provider: "telegram",
+            externalId: chatId,
+            displayName: normalizedHandle,
+            verified: true,
+          });
+        } catch (err) {
+          console.error("[users] telegram username sync failed", { chatId, err });
+        }
+      }
       return { user: existingUser, isNew: false };
     }
   }
@@ -349,6 +363,35 @@ export async function findUserByWhatsApp(
 
   if (error) throw new Error(`findUserByWhatsApp failed: ${error.message}`);
   return (data as tellaUser | null) ?? null;
+}
+
+/**
+ * Look up a verified Telegram user by their `@username` (case-insensitive).
+ * Used when a sender types `send 5 to @username`.
+ */
+export async function findUserByTelegramUsername(
+  username: string,
+): Promise<tellaUser | null> {
+  const clean = username.trim().replace(/^@/, "");
+  if (!clean) return null;
+
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("tella_user_channel")
+    .select("user_id")
+    .eq("provider", "telegram")
+    .not("verified_at", "is", null)
+    .ilike("display_name", clean)
+    .limit(1)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`findUserByTelegramUsername failed: ${error.message}`);
+  }
+  const userId = (data as { user_id: string } | null)?.user_id;
+  if (!userId) return null;
+
+  return findUserById(userId);
 }
 
 /**

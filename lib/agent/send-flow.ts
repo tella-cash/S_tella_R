@@ -1,5 +1,6 @@
 import type { Beneficiary, PendingActionPayload, SendFlowPendingPayload } from "@/lib/supabase/types";
 import type { Choice } from "@/lib/agent/menus";
+import type { MessageProvider } from "@/lib/messaging/processed-messages";
 import { classifyRecipient } from "@/lib/agent/parse-send";
 
 /**
@@ -127,7 +128,11 @@ export function parseSendReply(text: string): SendReplySlots {
 
   // Never split something that is already a complete destination.
   const whole = classifyRecipient(trimmed);
-  if (whole.kind === "phone" || whole.kind === "address") {
+  if (
+    whole.kind === "phone" ||
+    whole.kind === "address" ||
+    whole.kind === "telegram_username"
+  ) {
     return { amount: null, recipient: trimmed };
   }
 
@@ -169,7 +174,27 @@ export function beneficiaryChoices(beneficiaries: Beneficiary[]): Choice[] {
 }
 
 /** The question that opens the flow, with saved names to tap. */
-export function recipientPrompt(hasSaved: boolean): string {
+export function recipientPrompt(
+  hasSaved: boolean,
+  origin?: MessageProvider,
+): string {
+  const isTelegram = origin === "telegram";
+  if (isTelegram) {
+    return hasSaved
+      ? [
+          "Who are you sending to?",
+          "",
+          "Tap a saved name below, or send their Telegram *@username* (like @amara) or a Stellar wallet address starting with *G*.",
+        ].join("\n")
+      : [
+          "Who are you sending to?",
+          "",
+          "Send their Telegram *@username* (like @amara) or a Stellar wallet address starting with *G*.",
+          "",
+          "Once you've paid someone I'll offer to save them, so next time it's one tap.",
+        ].join("\n");
+  }
+
   return hasSaved
     ? [
         "Who are you sending to?",
@@ -186,7 +211,22 @@ export function recipientPrompt(hasSaved: boolean): string {
 }
 
 /** Asked when the amount arrived first — "send 5" — and the name has not. */
-export function recipientPromptWithAmount(amount: string, hasSaved: boolean): string {
+export function recipientPromptWithAmount(
+  amount: string,
+  hasSaved: boolean,
+  origin?: MessageProvider,
+): string {
+  const isTelegram = origin === "telegram";
+  if (isTelegram) {
+    return [
+      `${amount} USDC to who?`,
+      "",
+      hasSaved
+        ? "Tap a saved name below, or send their Telegram *@username* or a Stellar wallet address starting with *G*."
+        : "Send their Telegram *@username* (like @amara) or a Stellar wallet address starting with *G*.",
+    ].join("\n");
+  }
+
   return [
     `${amount} USDC to who?`,
     "",
