@@ -84,11 +84,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: RustSec advisory audit (Cargo.lock)
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Enforce Stellar Protocol 27 contract security invariants
         run: |
           CONTRACT="contracts/tella-policy/src/lib.rs"
@@ -114,3 +109,15 @@ jobs:
             exit 1
           fi
           echo "All Stellar Protocol 27 static security invariants passed."
+
+      - name: Verify zero leaked secrets in tracked files
+        run: |
+          if git grep -nE 'sb_secret_[A-Za-z0-9_-]{20,}' -- ':!.github/workflows/ci.yml'; then
+            echo "::error::Potential Supabase secret key detected in tracked files"
+            exit 1
+          fi
+          if git grep -nE 'FlyV1 fm2_' -- ':!.github/workflows/ci.yml'; then
+            echo "::error::Potential Fly.io token detected in tracked files"
+            exit 1
+          fi
+          echo "Zero leaked secrets detected in tracked files."

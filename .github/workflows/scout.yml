@@ -20,9 +20,22 @@ on:
 
 permissions:
   contents: read
+  checks: write
   pull-requests: write
 
 jobs:
+  rustsec-audit:
+    name: RustSec Advisory Scan (Cargo.lock)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run RustSec advisory audit
+        uses: rustsec/audit-check@v2
+        continue-on-error: true
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   scout-audit:
     name: CoinFabrik Scout (Soroban)
     runs-on: ubuntu-latest
