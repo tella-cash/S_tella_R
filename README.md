@@ -258,6 +258,7 @@ cp .env.example .env
 npx tsc --noEmit
 pnpm lint
 pnpm test
+npx tsx scripts/verify-deployments.ts --json
 npx tsx scripts/verify-deployments.ts --live
 pnpm build
 
