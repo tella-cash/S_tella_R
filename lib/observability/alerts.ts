@@ -27,13 +27,15 @@ export type AlertKind =
   | "wallet_provisioning_stuck"
   | "account_frozen"
   | "account_unfrozen"
+  | "contract_paused"
+  | "contract_upgraded"
   | "hold_notification_failed"
   // A setting that is present, syntactically fine, and wrong in a way only
   // the running system can see — so it cannot be caught at deploy time and
   // will otherwise present as users being told they have no money.
   | "config_invalid";
 
-interface AlertPayload {
+export interface AlertPayload {
   kind: AlertKind;
   message: string;
   /** Must not contain PII — these go to a third-party chat channel. */
