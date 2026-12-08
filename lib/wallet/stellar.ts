@@ -5,6 +5,7 @@ import {
   Horizon,
   Keypair,
   Operation,
+  Transaction,
   TransactionBuilder,
 } from "@stellar/stellar-sdk";
 import {
@@ -185,7 +186,7 @@ export function buildSponsoredAccountCreationXdr({
 }): string {
   const userPublicKey = userKeypair.publicKey();
   const tx = new TransactionBuilder(sponsorAccount, {
-    fee: String(Number(BASE_FEE) * 4),
+    fee: String(Number(BASE_FEE) * 100),
     networkPassphrase: passphrase,
   })
     .addOperation(
@@ -291,6 +292,18 @@ export async function establishUsdcTrustline(
   const account = await server.loadAccount(address);
   const { code, issuer } = usdcAsset();
 
+  // Mainnet sponsored-reserves provisioning already established the USDC
+  // trustline atomically inside createAccount. Skip the redundant changeTrust
+  // so a 0-XLM sponsored account never fails with tx_insufficient_balance.
+  const alreadyTrusted = account.balances.some(
+    (b) =>
+      b.asset_type !== "native" &&
+      b.asset_type !== "liquidity_pool_shares" &&
+      b.asset_code === code &&
+      b.asset_issuer === issuer,
+  );
+  if (alreadyTrusted) return;
+
   const tx = new TransactionBuilder(account, {
     fee: BASE_FEE,
     networkPassphrase: networkPassphrase(),
@@ -382,8 +395,26 @@ export async function submitSignedPayment(
   xdr: string,
 ): Promise<SubmitSignedPaymentResult> {
   const server = getServer();
-  const tx = TransactionBuilder.fromXDR(xdr, networkPassphrase());
-  const result = await server.submitTransaction(tx);
+  const passphrase = networkPassphrase();
+  const inner = TransactionBuilder.fromXDR(xdr, passphrase);
+
+  // On Mainnet, sponsored accounts hold 0 XLM — wrap their signed payment in a
+  // FeeBumpTransaction paid by the deployment sponsor so users never need XLM
+  // for gas.
+  let toSubmit = inner;
+  if (isMainnet() && process.env.STELLAR_SPONSOR_SECRET_KEY?.trim() && inner instanceof Transaction) {
+    const sponsorKeypair = loadSponsorKeypair();
+    const feeBump = TransactionBuilder.buildFeeBumpTransaction(
+      sponsorKeypair,
+      String(Number(BASE_FEE) * 100),
+      inner,
+      passphrase,
+    );
+    feeBump.sign(sponsorKeypair);
+    toSubmit = feeBump;
+  }
+
+  const result = await server.submitTransaction(toSubmit);
 
   console.log("[stellar] payment submitted", {
     hash: result.hash,
