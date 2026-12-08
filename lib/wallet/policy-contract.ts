@@ -315,3 +315,96 @@ export async function invokePolicySetPolicy({
     ],
   });
 }
+
+
+export interface BatchRecipientInput {
+  toAddress: string;
+  amountUsdc: string;
+}
+
+export interface BatchDryRunSummary {
+  allowed: boolean;
+  totalAmountStroops: bigint;
+  remainingDailyAfterStroops: bigint;
+  errorCode: number;
+}
+
+function encodeBatchRecipients(recipients: BatchRecipientInput[]): xdr.ScVal {
+  if (recipients.length === 0 || recipients.length > 10) {
+    throw new Error(`Batch size must be between 1 and 10 recipients (got ${recipients.length})`);
+  }
+  return nativeToScVal(
+    recipients.map((r) => ({
+      to: new Address(r.toAddress),
+      amount: usdcToStroops(r.amountUsdc),
+    })),
+  );
+}
+
+/** Invokes `batch_send(owner, recipients)` atomically on `TellaPolicyContract`. */
+export async function invokePolicyBatchSend({
+  ownerAddress,
+  secretCiphertext,
+  recipients,
+}: {
+  ownerAddress: string;
+  secretCiphertext: string;
+  recipients: BatchRecipientInput[];
+}): Promise<{ txHash: string; outcome: unknown }> {
+  return submitPolicyContractCall({
+    signerAddress: ownerAddress,
+    secretCiphertext,
+    method: "batch_send",
+    args: [new Address(ownerAddress).toScVal(), encodeBatchRecipients(recipients)],
+  });
+}
+
+/** Simulates `simulate_batch_send(owner, recipients)` read-only against Stellar RPC. */
+export async function simulatePolicyBatchSend({
+  ownerAddress,
+  recipients,
+}: {
+  ownerAddress: string;
+  recipients: BatchRecipientInput[];
+}): Promise<BatchDryRunSummary | null> {
+  const contractId = getPolicyContractId();
+  if (!contractId) return null;
+
+  const server = getStellarRpc();
+  const sourceAccount = await server.getAccount(ownerAddress);
+  const contract = new Contract(contractId);
+
+  const tx = new TransactionBuilder(sourceAccount, {
+    fee: BASE_FEE,
+    networkPassphrase: networkPassphrase(),
+  })
+    .addOperation(
+      contract.call(
+        "simulate_batch_send",
+        new Address(ownerAddress).toScVal(),
+        encodeBatchRecipients(recipients),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (!rpc.Api.isSimulationSuccess(sim) || !sim.result) {
+    throw new Error(
+      `Batch policy simulation failed: ${"error" in sim ? sim.error : "no result"}`,
+    );
+  }
+
+  const raw = scValToNative(sim.result.retval) as {
+    allowed: boolean;
+    total_amount: bigint;
+    remaining_daily_after: bigint;
+    error_code: number;
+  };
+  return {
+    allowed: Boolean(raw.allowed),
+    totalAmountStroops: BigInt(raw.total_amount),
+    remainingDailyAfterStroops: BigInt(raw.remaining_daily_after),
+    errorCode: Number(raw.error_code),
+  };
+}
