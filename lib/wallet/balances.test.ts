@@ -82,6 +82,66 @@ const CHECKS: Check[] = [
     "a whole number stays whole",
     () => classifyBalances([{ ...REAL_USDC, balance: "12.0000000" }], USDC)[0].amount === "12",
   ],
+  [
+    "filters out multiple spoofed USDC issuers and unrelated trustlines while keeping real USDC and XLM",
+    () => {
+      const spoof2: RawBalanceLine = {
+        asset_type: "credit_alphanum4",
+        asset_code: "USDC",
+        asset_issuer: "GSPOOF2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        balance: "500000.0000000",
+      };
+      const lpLine: RawBalanceLine = {
+        asset_type: "liquidity_pool_shares",
+        balance: "100.0000000",
+      };
+      const out = classifyBalances([SCAM_USDC, OTHER_ASSET, lpLine, REAL_USDC, spoof2, NATIVE], USDC);
+      return (
+        out.length === 2 &&
+        out[0].symbol === "USDC" &&
+        out[0].amount === "10" &&
+        out[1].symbol === "XLM" &&
+        out[1].amount === "42.5"
+      );
+    },
+  ],
+  [
+    "asset code matching is case-sensitive (lowercase usdc is ignored)",
+    () =>
+      classifyBalances(
+        [{ asset_type: "credit_alphanum4", asset_code: "usdc", asset_issuer: USDC.issuer, balance: "50.0000000" }],
+        USDC,
+      ).length === 0,
+  ],
+  [
+    "trustline missing asset_issuer is ignored even if asset_code matches",
+    () =>
+      classifyBalances(
+        [{ asset_type: "credit_alphanum4", asset_code: "USDC", balance: "25.0000000" }],
+        USDC,
+      ).length === 0,
+  ],
+  [
+    "zero native balance formats cleanly as \"0\"",
+    () => {
+      const out = classifyBalances([{ asset_type: "native", balance: "0.0000000" }], USDC);
+      return out.length === 1 && out[0].symbol === "XLM" && out[0].amount === "0";
+    },
+  ],
+  [
+    "strips trailing fractional zeros while keeping significant decimals",
+    () => {
+      const out = classifyBalances([{ ...REAL_USDC, balance: "0.0123000" }], USDC);
+      return out.length === 1 && out[0].amount === "0.0123";
+    },
+  ],
+  [
+    "formats large multi-million balance without losing digits",
+    () => {
+      const out = classifyBalances([{ ...REAL_USDC, balance: "123456789.0100000" }], USDC);
+      return out.length === 1 && out[0].amount === "123456789.01";
+    },
+  ],
 ];
 
 let passed = 0;

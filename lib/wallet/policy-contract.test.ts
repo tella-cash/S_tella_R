@@ -44,6 +44,19 @@ const CHECKS: Check[] = [
   ["rejects >7 decimals", () => throws(() => usdcToStroops("1.00000001"))],
   ["rejects negative amounts", () => throws(() => usdcToStroops("-5"))],
   ["rejects non-numeric strings", () => throws(() => usdcToStroops("abc"))],
+  ["trims leading and trailing whitespace", () => usdcToStroops("  42.5\t\n") === BigInt(425_000_000)],
+  ["converts zero whole and zero fractional cleanly", () => usdcToStroops("0") === BigInt(0) && usdcToStroops("0.0000000") === BigInt(0)],
+  ["handles leading zeros without octal/precision loss", () => usdcToStroops("00010.50") === BigInt(105_000_000)],
+  [
+    "preserves exact bigint precision above Number.MAX_SAFE_INTEGER stroops",
+    () =>
+      usdcToStroops("1000000000000.1234567") === BigInt("10000000000001234567") &&
+      usdcToStroops("9007199254740993") === BigInt("90071992547409930000000"),
+  ],
+  ["rejects empty and whitespace-only strings", () => throws(() => usdcToStroops("")) && throws(() => usdcToStroops("   "))],
+  ["rejects leading or trailing decimal point", () => throws(() => usdcToStroops(".5")) && throws(() => usdcToStroops("5."))],
+  ["rejects scientific notation and explicit plus sign", () => throws(() => usdcToStroops("1e5")) && throws(() => usdcToStroops("+5"))],
+  ["rejects internal whitespace or currency symbols", () => throws(() => usdcToStroops("1 000")) && throws(() => usdcToStroops("$10"))],
   [
     "resolves deployed testnet contract ID from .deployments/testnet.json when override is unset",
     () =>
