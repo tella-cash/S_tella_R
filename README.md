@@ -2,7 +2,7 @@
 
 # Tella Stellar (`tella-cash/S_tella_R`)
 
-**A conversational Stellar Mainnet USDC wallet inside Telegram & WhatsApp — powered by Protocol 27 Stellar Smart Contracts, gasless sponsored reserves, WebAuthn biometrics & 4-digit PIN confirmation, 24-hour timelocked escrows, and zero-login panic freeze.**
+**A conversational Stellar Mainnet USDC wallet inside Telegram & WhatsApp — powered by Protocol 27 Stellar Smart Contracts, gasless sponsored reserves, WebAuthn biometrics & PIN confirmation, 24-hour timelocked escrows, and zero-login panic freeze.**
 
 [![License: MIT](https://img.shields.io/github/license/tella-cash/S_tella_R?style=flat-square)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/tella-cash/S_tella_R/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/tella-cash/S_tella_R/actions/workflows/ci.yml)
@@ -53,6 +53,10 @@ Every core component of Tella Stellar is **live and verifiable on Stellar Mainne
 
 ### Verified End-to-End Mainnet Transaction Trail (Live User Wallet `GC3F…TLAQ`)
 
+<p align="center">
+  <img src="docs/assets/mainnet-flow.jpg" alt="Verified Stellar Mainnet Transaction Flow — Create Wallet, Receive USDC, Biometrics/PIN Confirmation, Settle On-Chain via tella-policy" width="100%" />
+</p>
+
 All four stages below executed live on **Stellar Mainnet** on user wallet [`GC3FNZPBFMOPMQSVREPP7IDAUYTTRW2RZNWI7VZO7ANW33OG5P2STLAQ`](https://stellar.expert/explorer/public/account/GC3FNZPBFMOPMQSVREPP7IDAUYTTRW2RZNWI7VZO7ANW33OG5P2STLAQ):
 
 | Stage | What Happened | On-Chain Mainnet Proof |
@@ -60,11 +64,18 @@ All four stages below executed live on **Stellar Mainnet** on user wallet [`GC3F
 | **1. Contract Deploy & Policy Config** | Compiled `15.26 KB` `wasm32v1-none` binary uploaded, instantiated via atomic `__constructor` (separate Admin `GCO56…OZQQ` + Circle USDC SAC), and verified with a live `set_policy` event (`PolicyUpdated`). | [WASM Upload](https://stellar.expert/explorer/public/tx/34ebe1088c9b990d74d54817e94ea2247f97f374218c2bf9c15209cf03a0feea) · [Deploy Tx](https://stellar.expert/explorer/public/tx/b5dd323a0d571244af75053d64801638424522e3c610d60f76a835cc7742f2d2) · [`set_policy` Tx](https://stellar.expert/explorer/public/tx/b174113532eae151f9172a42410a2061bf8211c96d25d8d16617021f601c3910) |
 | **2. Zero-XLM Sponsored Wallet Creation** | User messaged `@TellaStellarBot` (`/start` → name). Backend generated an Ed25519 keypair, envelope-encrypted the secret (`AES-256-GCM`), and ran an atomic 4-op sponsored-reserves tx (`beginSponsoringFutureReserves` → `createAccount(0)` → `changeTrust(USDC)` → `endSponsoringFutureReserves`) activating both XLM & Circle USDC in one ledger. | [`8a6435ed…fd7`](https://stellar.expert/explorer/public/tx/8a6435ed2bf5f838c2dd1a8f736aa5a9a8468ae65fb54175a983b234847c2fd7) |
 | **3. Receiving USDC from External Wallet** | An external Stellar Mainnet wallet (`GAGV…KN5L`) sent `0.50 USDC` directly to `GC3F…TLAQ`. The always-on Fly.io worker (`workers/stellar-stream-worker.ts`) streams USDC deposits, forwards them to `/api/internal/stellar-payment` (idempotently deduplicated by operation ID), persists the credit in `tella_transactions`, and sends an instant `💰 Received` alert in chat. | [`4df895f2…42f`](https://stellar.expert/explorer/public/tx/4df895f24ab37ca297d3c958b0c3f71877c08ee4b3fb1b94f6556eaf409f442f) |
-| **4. Confirming & Sending USDC via `tella-policy`** | User initiated a send in `@TellaStellarBot` (`By @username` or `By wallet address`), opened the single-use `/confirm/[token]` page, verified out-of-band with **WebAuthn biometrics (Face ID / Touch ID)** or **4-digit secret PIN**, and executed a live `invoke_host_function` transfer through `tella-policy` (`CBZAPW…GMFX5`) with instant chat receipt and 1-tap contact saving. | [`8a57b146…520`](https://stellar.expert/explorer/public/tx/8a57b14619d28deb6e56fdf18815ed07deab990a7e8f67404379b5ab60676520) |
+| **4. Confirming & Sending USDC via `tella-policy`** | User initiated a send in `@TellaStellarBot` (`By @username` or `By wallet address`), opened the single-use `/confirm/[token]` page, verified out-of-band with **WebAuthn biometrics (Face ID / Touch ID)** or **PIN confirmation**, and executed a live `invoke_host_function` transfer through `tella-policy` (`CBZAPW…GMFX5`) with instant chat receipt and 1-tap contact saving. | [`8a57b146…520`](https://stellar.expert/explorer/public/tx/8a57b14619d28deb6e56fdf18815ed07deab990a7e8f67404379b5ab60676520) |
 
 ---
 
 ## System Architecture
+
+<p align="center">
+  <img src="docs/assets/architecture.jpg" alt="Tella Stellar Mainnet System Architecture — Telegram/WhatsApp, Vercel Next.js 16, Supabase Postgres, Stellar Mainnet tella-policy & Circle USDC SAC, Fly.io Dual Worker & GitHub Actions Cron" width="100%" />
+</p>
+
+<details>
+<summary>View interactive Mermaid architecture source</summary>
 
 ```mermaid
 flowchart LR
@@ -76,7 +87,7 @@ flowchart LR
     subgraph Vercel["Next.js 16 App Router (Vercel Production)"]
         WH["Webhook Routes\n/api/telegram · /api/whatsapp/*"]
         AG["Agent & Intent Router\nTier-0 Fast-Path + Local Decoder"]
-        CONF["Out-of-Band Security Pages\n/confirm/:token (Face ID / PIN)\n/security/:token (4-Digit PIN)\n/panic (Zero-Login Freeze)"]
+        CONF["Out-of-Band Security Pages\n/confirm/:token (Face ID / PIN)\n/security/:token (PIN Setup)\n/panic (Zero-Login Freeze)"]
         INT["Internal & Cron APIs\n/api/internal/stellar-payment\n/api/cron/release-holds\n/api/cron/retry-wallets"]
     end
 
@@ -114,6 +125,8 @@ flowchart LR
     INT -->|"Instant Receipts & Alerts"| WA
 ```
 
+</details>
+
 ---
 
 ## End-to-End Lifecycle: Receive, Confirm, Send, Hold & Save
@@ -138,7 +151,7 @@ sequenceDiagram
     Bot->>DB: Resolve linked account / verify limits & spend reservation
     Bot->>DB: Create single-use tella_pending_send (5-min TTL)
     Bot->>User: Send single-use /confirm/:token link (typing "yes" never moves funds)
-    User->>Page: Open link -> Approve with Face ID / Touch ID or 4-digit PIN
+    User->>Page: Open link -> Approve with Face ID / Touch ID or PIN confirmation
     Page->>DB: Verify WebAuthn / scrypt PIN (rate-limited) & claim send atomically
 
     alt Amount < hold_threshold (Immediate Transfer)
@@ -167,7 +180,7 @@ sequenceDiagram
 
 2. **Confirming Transactions (`app/confirm/[token]` + `app/security/[token]`):**
    - **Nothing moves from chat text.** Every outbound transfer creates a single-use, 5-minute `tella_pending_send` row and returns an out-of-band link.
-   - Users approve with **WebAuthn Passkeys** (Face ID / Touch ID / fingerprint via `@simplewebauthn`, sending an immediate `"🔐 Face ID / biometrics saved"` notice on enrollment) or a **scrypt-hashed 4-digit secret PIN** prompted right at wallet creation (and reachable anytime via `/pin`).
+   - Users approve with **WebAuthn Passkeys** (Face ID / Touch ID / fingerprint via `@simplewebauthn`, sending an immediate `"🔐 Face ID / biometrics saved"` notice on enrollment) or **PIN confirmation** (scrypt-hashed, prompted right at wallet creation and reachable anytime via `/pin`).
    - Failed attempts are tracked in `tella_auth_attempts` with DB-enforced lockout (fails closed).
 
 3. **Sending Money (`lib/agent/handler.ts` + `lib/sends/execute.ts` + `lib/wallet/stellar.ts`):**
@@ -224,7 +237,7 @@ Compiled to **`15,622` bytes (`15.26 KB` / `128 KB` limit)** targeting `wasm32v1
 | **Web & APIs** | Next.js 16 (App Router), React 19, TypeScript (strict), Tailwind CSS v4 |
 | **Stellar Client** | `@stellar/stellar-sdk` v17 — Validation Cloud Archival Mainnet RPC + Horizon |
 | **Database** | Supabase Postgres — 30 numbered migrations (`0000`–`0029`) + Row Level Security |
-| **Device Auth** | WebAuthn Passkeys (`@simplewebauthn` v13) + scrypt 4-digit PIN + DB rate-limiting |
+| **Device Auth** | WebAuthn Passkeys (`@simplewebauthn` v13) + scrypt PIN confirmation + DB rate-limiting |
 | **Messaging** | Telegram Bot API (`@TellaStellarBot`) + Meta WhatsApp Cloud API / Twilio |
 | **Background Infra** | Fly.io always-on worker (`Dockerfile.worker` + `fly.toml`) + GitHub Actions Cron |
 
@@ -298,7 +311,7 @@ Copy `.env.example` to `.env`. Core Stellar Mainnet production variables:
 
 ## Security & Custody Transparency
 
-> **Custody model (stated clearly):** Today's web backend generates user keypairs and encrypts secrets at rest with AES-256-GCM (`lib/wallet/secret-envelope.ts`), signing **only** after out-of-band WebAuthn Passkey or 4-digit PIN verification. This is **server-managed encrypted custody** guarded by on-chain `tella-policy` spend caps, 24h timelocks, and guardian freeze — **not** yet browser-signed non-custodial passkey smart accounts. Migrating `/confirm/[token]` to non-custodial CAP-51 passkey smart accounts (`@stellar/smart-account-kit` + OpenZeppelin Relayer, already scaffolded in [`lib/wallet/smart-account.ts`](lib/wallet/smart-account.ts)) is our Tranche 1 milestone in [`docs/SCF_BUILD_PROPOSAL.md`](docs/SCF_BUILD_PROPOSAL.md).
+> **Custody model (stated clearly):** Today's web backend generates user keypairs and encrypts secrets at rest with AES-256-GCM (`lib/wallet/secret-envelope.ts`), signing **only** after out-of-band WebAuthn Passkey or PIN confirmation. This is **server-managed encrypted custody** guarded by on-chain `tella-policy` spend caps, 24h timelocks, and guardian freeze — **not** yet browser-signed non-custodial passkey smart accounts. Migrating `/confirm/[token]` to non-custodial CAP-51 passkey smart accounts (`@stellar/smart-account-kit` + OpenZeppelin Relayer, already scaffolded in [`lib/wallet/smart-account.ts`](lib/wallet/smart-account.ts)) is our Tranche 1 milestone in [`docs/SCF_BUILD_PROPOSAL.md`](docs/SCF_BUILD_PROPOSAL.md).
 
 Found a security issue? Please **do not** open a public issue — report privately via [GitHub Security Advisories](https://github.com/tella-cash/S_tella_R/security/advisories/new).
 
