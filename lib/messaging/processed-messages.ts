@@ -43,14 +43,26 @@ export function messageKey(provider: MessageProvider, messageId: string): string
  * true. This does mean the table must exist before the code that calls it
  * deploys — the same ordering requirement as migrations 0007, 0008 and 0011.
  */
+export interface ProcessedMessageStore {
+  from(table: string): {
+    insert(row: {
+      key: string;
+      provider: MessageProvider;
+      message_id: string;
+    }): PromiseLike<{ error: { code?: string; message: string } | null }>;
+  };
+}
+
 export async function claimMessage({
   provider,
   messageId,
+  store,
 }: {
   provider: MessageProvider;
   messageId: string;
+  store?: ProcessedMessageStore;
 }): Promise<boolean> {
-  const supabase = getSupabaseAdmin();
+  const supabase = store ?? getSupabaseAdmin();
 
   const { error } = await supabase.from(TABLE).insert({
     key: messageKey(provider, messageId),
