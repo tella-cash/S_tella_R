@@ -28,7 +28,7 @@ jobs:
     name: RustSec Advisory Scan (Cargo.lock)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Run RustSec advisory audit
         uses: rustsec/audit-check@v2
@@ -40,7 +40,7 @@ jobs:
     name: CoinFabrik Scout (Soroban)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Run CoinFabrik Scout static analyzer
         uses: coinfabrik/scout-actions@v3.2
