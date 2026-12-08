@@ -22,10 +22,12 @@ type Stage =
 export function SecurityClient({
   token,
   hasPasskey,
+  isFirstTime = false,
   returnTo,
 }: {
   token: string;
   hasPasskey: boolean;
+  isFirstTime?: boolean;
   returnTo: ReturnTarget;
 }) {
   const [stage, setStage] = useState<Stage>({ kind: "form" });
@@ -40,10 +42,10 @@ export function SecurityClient({
       <div className="px-7 pt-8 pb-2">
         <div className="flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.2em] text-ink-400">
           <LockIcon className="h-3.5 w-3.5 text-accent-500" />
-          Account recovery
+          {isFirstTime ? "Wallet security" : "Account recovery"}
         </div>
         <h1 className="mt-4 font-display text-3xl text-ink-900">
-          Set a new PIN
+          {isFirstTime ? "Set your 4-digit PIN" : "Set a new PIN"}
         </h1>
       </div>
 
@@ -60,6 +62,7 @@ export function SecurityClient({
               <ResetForm
                 token={token}
                 hasPasskey={hasPasskey}
+                isFirstTime={isFirstTime}
                 onStageChange={setStage}
               />
             )}
@@ -86,10 +89,12 @@ export function SecurityClient({
 function ResetForm({
   token,
   hasPasskey,
+  isFirstTime,
   onStageChange,
 }: {
   token: string;
   hasPasskey: boolean;
+  isFirstTime: boolean;
   onStageChange: (next: Stage) => void;
 }) {
   const [pin, setPin] = useState("");
@@ -101,6 +106,7 @@ function ResetForm({
   // twice, since the second attempt would 409 and look like a failure.
   const busyRef = useRef(false);
   const [busy, setBusy] = useState(false);
+  const maxLen = isFirstTime ? 4 : 8;
 
   function rejectInPlace(message: string) {
     setValidationMessage(message);
@@ -111,8 +117,8 @@ function ResetForm({
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (busyRef.current) return;
-    if (!/^\d{4,8}$/.test(pin)) {
-      rejectInPlace("PIN must be 4–8 digits.");
+    if (isFirstTime ? !/^\d{4}$/.test(pin) : !/^\d{4,8}$/.test(pin)) {
+      rejectInPlace(isFirstTime ? "PIN must be exactly 4 digits." : "PIN must be 4–8 digits.");
       return;
     }
     if (pin !== pin2) {
@@ -152,7 +158,9 @@ function ResetForm({
   return (
     <form onSubmit={submit} className="space-y-3">
       <p className="text-sm leading-relaxed text-ink-500">
-        Choose a 4–8 digit PIN. This replaces your old one everywhere.
+        {isFirstTime
+          ? "Choose a secret 4-digit PIN to approve every USDC transfer. Never share it in chat."
+          : "Choose a 4–8 digit PIN. This replaces your old one everywhere."}
       </p>
 
       <motion.div
@@ -164,18 +172,18 @@ function ResetForm({
           type="password"
           inputMode="numeric"
           autoComplete="new-password"
-          placeholder="New PIN"
+          placeholder={isFirstTime ? "4-digit PIN" : "New PIN"}
           value={pin}
-          onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 8))}
+          onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, maxLen))}
           className="w-full rounded-2xl border border-ink-200 bg-surface-0 px-5 py-4 text-center text-2xl tracking-[0.5em] text-ink-900 outline-none transition-colors focus:border-accent-500"
         />
         <input
           type="password"
           inputMode="numeric"
           autoComplete="new-password"
-          placeholder="Confirm PIN"
+          placeholder={isFirstTime ? "Confirm 4-digit PIN" : "Confirm PIN"}
           value={pin2}
-          onChange={(e) => setPin2(e.target.value.replace(/\D/g, "").slice(0, 8))}
+          onChange={(e) => setPin2(e.target.value.replace(/\D/g, "").slice(0, maxLen))}
           className="w-full rounded-2xl border border-ink-200 bg-surface-0 px-5 py-4 text-center text-2xl tracking-[0.5em] text-ink-900 outline-none transition-colors focus:border-accent-500"
         />
       </motion.div>
@@ -209,7 +217,7 @@ function ResetForm({
         disabled={busy}
         className="w-full rounded-2xl bg-accent-500 px-6 py-4 text-base font-medium text-white shadow-accent transition-all hover:bg-accent-600 active:scale-[0.98] disabled:opacity-60"
       >
-        Save new PIN
+        {isFirstTime ? "Save 4-digit PIN" : "Save new PIN"}
       </button>
     </form>
   );

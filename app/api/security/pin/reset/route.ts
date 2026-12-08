@@ -117,17 +117,24 @@ export async function POST(request: Request) {
   // Out-of-band notice. If the reset wasn't the account owner, this is the
   // message that tells them — so it is sent even though they're looking at
   // the success screen already.
+  const isFirstTime = !ctx.user.pin_hash;
   try {
     await notifyUser({
       user: ctx.user,
-      body: [
-        "🔐 Your tella PIN was just changed.",
-        ...(removedPasskeys > 0
-          ? [`Face ID / fingerprint was also removed from ${removedPasskeys} device${removedPasskeys === 1 ? "" : "s"}.`]
-          : []),
-        "",
-        "If this wasn't you, reply here immediately.",
-      ].join("\n"),
+      body: isFirstTime
+        ? [
+            "🔐 Your secret 4-digit transaction PIN is set!",
+            "",
+            "Every USDC transfer will now require your PIN (or biometrics) to approve.",
+          ].join("\n")
+        : [
+            "🔐 Your tella PIN was just changed.",
+            ...(removedPasskeys > 0
+              ? [`Face ID / fingerprint was also removed from ${removedPasskeys} device${removedPasskeys === 1 ? "" : "s"}.`]
+              : []),
+            "",
+            "If this wasn't you, reply here immediately.",
+          ].join("\n"),
     });
   } catch (err) {
     console.error("[security] reset notification failed", {

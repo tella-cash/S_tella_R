@@ -49,6 +49,7 @@ export default async function SecurityPage({
       <SecurityClient
         token={token}
         hasPasskey={hasPasskey}
+        isFirstTime={!ctx.user.pin_hash}
         returnTo={returnTarget(ctx.user, asProvider(ctx.token.payload?.origin))}
       />
     </ConfirmShell>

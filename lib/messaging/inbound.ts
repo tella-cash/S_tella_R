@@ -9,6 +9,11 @@ import { provisionWalletForUser } from "@/lib/wallet/provision";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { QUICK_CHOICES } from "@/lib/agent/menus";
 import { SITE } from "@/lib/data/site";
+import {
+  createResetToken,
+  buildResetUrl,
+  RESET_TTL_MINUTES,
+} from "@/lib/security/reset-tokens";
 
 /**
  * The inbound pipeline, once.
@@ -209,11 +214,12 @@ async function provisionWallet(
     const supabase = getSupabaseAdmin();
     const { data } = await supabase
       .from("tella_users")
-      .select("wallet_address")
+      .select("wallet_address, pin_hash")
       .eq("id", userId)
       .single();
 
-    const address = (data as { wallet_address: string } | null)?.wallet_address;
+    const row = data as { wallet_address: string | null; pin_hash: string | null } | null;
+    const address = row?.wallet_address;
     if (!address) return;
 
     await renderResult({
@@ -221,15 +227,42 @@ async function provisionWallet(
       to,
       result: {
         reply: [
-          "✅ Your wallet is ready!",
+          "✅ Your Stellar Mainnet wallet is ready!",
           "",
           `Address: \`${address}\``,
           "",
-          "Send USDC to this address on Stellar to fund your account, then tap below to get started.",
+          "Send USDC to this address on Stellar to fund your account.",
         ].join("\n"),
         choices: QUICK_CHOICES,
       },
     });
+
+    if (!row?.pin_hash) {
+      try {
+        const pinToken = await createResetToken(userId, "pin_reset", provider.id);
+        const pinUrl = buildResetUrl(pinToken.id);
+        await renderResult({
+          provider,
+          to,
+          result: {
+            reply: [
+              "🔐 Final security step: set your secret 4-digit PIN.",
+              "",
+              "You'll use this PIN (or Face ID / fingerprint) to approve every USDC transfer. Never type your PIN in chat.",
+              "",
+              `Link expires in ${RESET_TTL_MINUTES} minutes.`,
+            ].join("\n"),
+            link: { label: "Set 4-digit PIN", url: pinUrl },
+          },
+        });
+      } catch (pinErr) {
+        console.error("[inbound] failed to issue onboarding PIN setup link", {
+          provider: provider.id,
+          userId,
+          pinErr,
+        });
+      }
+    }
   } catch (err) {
     console.error("[inbound] provisionWallet failed", { provider: provider.id, userId, err });
   }

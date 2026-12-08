@@ -689,7 +689,26 @@ async function handleOnboardedUser({
 
   // Matched before decode() on purpose — see detect-reset-request.ts. A
   // locked-out user must get the recovery link even when sendam-ai is down.
-  if (isResetRequest(trimmed)) return startPinReset(user, origin);
+  const strippedForPin = stripCommandPrefix(trimmed);
+  if (
+    isResetRequest(trimmed) ||
+    /^(?:set|setup|create|my)?\s*pin$/i.test(strippedForPin)
+  ) {
+    return startPinReset(user, origin);
+  }
+
+  // Self-heal failed/unprovisioned wallets immediately on the next interaction
+  // instead of waiting up to 30 minutes for the retry-wallets cron.
+  if (user.wallet_status === "failed" || user.wallet_status === "none") {
+    return {
+      reply: [
+        `Setting up your Stellar Mainnet wallet now, ${name} — give me a few seconds.`,
+        "",
+        "I'll send your wallet address and 4-digit PIN link as soon as it's active.",
+      ].join("\n"),
+      sideEffect: { kind: "provision_wallet", userId: user.id },
+    };
+  }
 
   // Tier 0. Taps on our own buttons and the handful of unambiguous typed
   // commands never leave this server: no latency, no cost, and no dependency
@@ -855,7 +874,20 @@ async function startPinReset(
     };
   }
 
-  console.log("[security] reset link issued", { userId: user.id });
+  console.log("[security] reset link issued", { userId: user.id, firstTime: !user.pin_hash });
+
+  if (!user.pin_hash) {
+    return {
+      reply: [
+        `Set your secret 4-digit PIN, ${name} 🔐`,
+        "",
+        "Tap below to choose the 4-digit PIN you'll use to approve every USDC transaction. Never type your PIN in chat.",
+        "",
+        `This link works once and expires in ${RESET_TTL_MINUTES} minutes.`,
+      ].join("\n"),
+      link: { label: "Set 4-digit PIN", url },
+    };
+  }
 
   return {
     reply: [
