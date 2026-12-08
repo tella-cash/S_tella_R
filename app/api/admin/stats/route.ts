@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { ADMIN_COOKIE_NAME, readAdminCookie } from "@/lib/admin/session";
+import { getAdminNetworkStatus } from "@/lib/admin/network-status";
 import { loadDashboard } from "@/lib/analytics/queries";
 
 export const dynamic = "force-dynamic";
@@ -22,7 +23,11 @@ export async function GET() {
   }
 
   try {
-    return NextResponse.json(await loadDashboard());
+    const dashboard = await loadDashboard();
+    return NextResponse.json({
+      ...dashboard,
+      stellar: getAdminNetworkStatus(),
+    });
   } catch (err) {
     console.error("[admin] stats failed", err);
     return NextResponse.json({ error: "Couldn't load stats" }, { status: 500 });
