@@ -1,0 +1,99 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Tella x402 Agentic Policy Verification API",
+    "version": "1.0.0",
+    "description": "Standards-compliant HTTP 402 (@x402/stellar / CAIP-2 stellar:pubnet) machine-payable API allowing AI agents to query Stellar wallet risk/policy posture and sponsor-reserve quotes settled in Circle USDC SEP-41 SAC."
+  },
+  "x-x402": {
+    "version": 1,
+    "scheme": "exact",
+    "network": "stellar:pubnet",
+    "assetStandard": "SEP-41",
+    "usdcSacContractId": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75",
+    "classicUsdcAsset": {
+      "code": "USDC",
+      "issuer": "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"
+    },
+    "policyContractId": "CBZAPWINBEP3OD5OJGF53R5FHTHDPRMU5ANA3YEKLIQBIPB42DEGMFX5"
+  },
+  "paths": {
+    "/api/x402/policy-check": {
+      "get": {
+        "operationId": "getWalletPolicyCheck",
+        "summary": "Query Stellar wallet policy posture and sponsor-reserve quote (x402 paid)",
+        "parameters": [
+          {
+            "name": "wallet",
+            "in": "query",
+            "required": true,
+            "description": "Stellar Ed25519 public key (G...)",
+            "schema": {
+              "type": "string",
+              "pattern": "^G[A-Z2-7]{55}$"
+            }
+          },
+          {
+            "name": "X-PAYMENT",
+            "in": "header",
+            "required": false,
+            "description": "Base64-encoded JSON SEP-41 USDC SAC payment receipt (txHash, payer, amountStroops, assetContractId, network)",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Signed policy posture and sponsor-reserve quote after verified SAC settlement",
+            "headers": {
+              "X-PAYMENT-RESPONSE": {
+                "description": "Base64-encoded settlement confirmation",
+                "schema": { "type": "string" }
+              },
+              "X-TELLA-SIGNATURE": {
+                "description": "HMAC-SHA256 signature over canonical JSON response",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "wallet": { "type": "string" },
+                    "caip2Network": { "type": "string" },
+                    "policyContractId": { "type": ["string", "null"] },
+                    "policyPosture": {
+                      "type": "object",
+                      "properties": {
+                        "frozen": { "type": ["boolean", "null"] },
+                        "riskLevel": { "type": "string", "enum": ["normal", "high"] }
+                      }
+                    },
+                    "sponsorReserveQuote": {
+                      "type": "object",
+                      "properties": {
+                        "baseReserveEntries": { "type": "integer" },
+                        "estimatedXlm": { "type": "string" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or missing wallet query parameter"
+          },
+          "402": {
+            "description": "Payment Required — returns Stellar x402 SEP-41 Circle USDC SAC payment requirements"
+          },
+          "409": {
+            "description": "Conflict — payment transaction hash has already been redeemed (replay protection)"
+          }
+        }
+      }
+    }
+  }
+}
