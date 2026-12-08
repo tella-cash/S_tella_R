@@ -1,6 +1,10 @@
 import { NextResponse, after } from "next/server";
-import crypto from "node:crypto";
 import { handleInbound } from "@/lib/messaging/inbound";
+import {
+  verifyMetaSignature,
+  extractMetaTextMessages,
+  type MetaWebhookPayload,
+} from "@/lib/whatsapp/meta-webhook";
 import { allowUnsignedWebhooks, redactNumber } from "@/lib/whatsapp/signature-policy";
 
 // The reply is composed inside after(), past the 200 the provider already
@@ -72,7 +76,7 @@ export async function POST(request: Request) {
 
   // Meta sends many event types (status updates, deliveries, etc.).
   // We only act on inbound text messages here; status events are 200'd silently.
-  const messages = extractTextMessages(payload);
+  const messages = extractMetaTextMessages(payload);
 
   if (messages.length === 0) {
     return new NextResponse(null, { status: 200 });
@@ -109,88 +113,3 @@ export async function POST(request: Request) {
   return new NextResponse(null, { status: 200 });
 }
 
-function verifyMetaSignature(rawBody: string, signature: string): boolean {
-  const secret = process.env.META_WHATSAPP_APP_SECRET;
-  if (!secret || !signature.startsWith("sha256=")) return false;
-
-  const expected = crypto
-    .createHmac("sha256", secret)
-    .update(rawBody)
-    .digest("hex");
-  const received = signature.slice("sha256=".length);
-
-  const expectedBuf = Buffer.from(expected, "hex");
-  const receivedBuf = Buffer.from(received, "hex");
-  if (expectedBuf.length !== receivedBuf.length) return false;
-  return crypto.timingSafeEqual(expectedBuf, receivedBuf);
-}
-
-interface IncomingMessage {
-  fromE164: string;
-  text: string;
-  messageId: string;
-  profileName?: string;
-}
-
-interface MetaWebhookPayload {
-  object?: string;
-  entry?: Array<{
-    changes?: Array<{
-      field?: string;
-      value?: {
-        contacts?: Array<{ profile?: { name?: string }; wa_id?: string }>;
-        messages?: Array<{
-          id?: string;
-          from?: string;
-          type?: string;
-          text?: { body?: string };
-          interactive?: {
-            type?: string;
-            button_reply?: { id?: string; title?: string };
-            list_reply?: { id?: string; title?: string };
-          };
-        }>;
-      };
-    }>;
-  }>;
-}
-
-function extractTextMessages(payload: MetaWebhookPayload): IncomingMessage[] {
-  const out: IncomingMessage[] = [];
-  for (const entry of payload.entry ?? []) {
-    for (const change of entry.changes ?? []) {
-      const value = change.value;
-      const profile = value?.contacts?.[0]?.profile?.name;
-      for (const m of value?.messages ?? []) {
-        if (!m.from || !m.id) continue;
-
-        if (m.type === "text" && m.text?.body) {
-          out.push({
-            fromE164: m.from,
-            text: m.text.body,
-            messageId: m.id,
-            profileName: profile,
-          });
-          continue;
-        }
-
-        // Tapped quick-reply button or list row — route its title through
-        // the same classifier as typed text (mirrors Twilio's ButtonText).
-        if (m.type === "interactive") {
-          const title =
-            m.interactive?.button_reply?.title ??
-            m.interactive?.list_reply?.title;
-          if (title) {
-            out.push({
-              fromE164: m.from,
-              text: title,
-              messageId: m.id,
-              profileName: profile,
-            });
-          }
-        }
-      }
-    }
-  }
-  return out;
-}

@@ -5,7 +5,7 @@ import {
   answerTelegramCallback,
 } from "@/lib/telegram/client";
 import { handleInbound } from "@/lib/messaging/inbound";
-import { titleForCallbackData } from "@/lib/agent/menus";
+import { extractTelegramInbound, type TelegramUpdate } from "@/lib/telegram/webhook";
 import { upsertChannel, ChannelOwnedByAnotherUserError } from "@/lib/messaging/channels";
 import { loadResetContext, consumeResetToken } from "@/lib/security/reset-tokens";
 import { notifyUserPrimary } from "@/lib/messaging/notify";
@@ -29,23 +29,6 @@ export const maxDuration = 60;
  * setWebhook time. Verified in constant time, failing closed when unset.
  */
 
-interface TelegramUpdate {
-  update_id: number;
-  message?: {
-    message_id: number;
-    text?: string;
-    chat: { id: number; type: string };
-    from?: { id: number; username?: string; first_name?: string };
-  };
-  /** A tapped inline-keyboard button. See lib/telegram/client.ts. */
-  callback_query?: {
-    id: string;
-    data?: string;
-    message?: { message_id: number; chat: { id: number; type: string } };
-    from?: { id: number; username?: string };
-  };
-}
-
 export async function POST(request: Request) {
   if (!verifyTelegramSecret(request.headers.get("x-telegram-bot-api-secret-token"))) {
     raiseAlert({
@@ -63,7 +46,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  const inbound = extractInbound(update);
+  const inbound = extractTelegramInbound(update);
   if (!inbound) {
     // An update this route cannot act on. If it was a tapped button, the
     // spinner is ALREADY turning on the user's screen and the only thing that
@@ -122,71 +105,6 @@ export async function POST(request: Request) {
   });
 
   return NextResponse.json({ ok: true });
-}
-
-interface InboundUpdate {
-  chatId: string;
-  text: string;
-  messageId: string;
-  username: string | null;
-  tapped: boolean;
-  callbackId: string | null;
-  /** Set when this is the `/start <token>` linking handshake. */
-  startToken: string | null;
-}
-
-/**
- * Flatten Telegram's two inbound shapes into one.
- *
- * A tapped inline button arrives as a callback_query carrying the choice's
- * id, not its label. Resolving it back to the title here is what keeps the
- * promise made in lib/agent/menus.ts: by the time anything downstream sees
- * it, a tap is indistinguishable from the user having typed the button.
- */
-function extractInbound(update: TelegramUpdate): InboundUpdate | null {
-  const cb = update.callback_query;
-  if (cb?.data && cb.message) {
-    const title = titleForCallbackData(cb.data);
-    // An id we no longer render — an old message tapped after a deploy that
-    // renamed it. Acknowledged rather than answered, since guessing what a
-    // retired button used to mean is exactly the wrong move on a wallet.
-    if (!title) {
-      console.warn("[telegram] unknown callback id", { data: cb.data });
-      return null;
-    }
-    return {
-      chatId: String(cb.message.chat.id),
-      text: title,
-      // Deduped on the callback id, not the message id: the same message can
-      // be tapped more than once and each tap is a real, separate intent.
-      messageId: `cb:${cb.id}`,
-      username: cb.from?.username ?? null,
-      tapped: true,
-      callbackId: cb.id,
-      startToken: null,
-    };
-  }
-
-  const message = update.message;
-  // Only plain text in private chats. A group chat containing a wallet bot is
-  // not something to serve balances into by accident.
-  if (!message?.text || message.chat.type !== "private") return null;
-
-  const trimmed = message.text.trim();
-
-  // `/start <token>` is the linking handshake, and the one thing that must
-  // run before the user is resolved — by definition there is no user yet.
-  const startMatch = /^\/start\s+(\S+)$/.exec(trimmed);
-
-  return {
-    chatId: String(message.chat.id),
-    text: trimmed,
-    messageId: String(update.update_id),
-    username: message.from?.username ?? null,
-    tapped: false,
-    callbackId: null,
-    startToken: startMatch ? startMatch[1] : null,
-  };
 }
 
 /**
