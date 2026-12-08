@@ -52,6 +52,21 @@ flowchart LR
 4. **Checks-Effects-Interactions:** Daily spend, hold creation, hold release, and hold cancellation persist state updates *before* invoking `token_client.transfer(...)`.
 5. **Structured Events (CAP-0067):** All state transitions emit `#[contractevent]` structs (`PolicyUpdated`, `AccountFrozenEvent`, `AccountUnfrozenEvent`, `SendExecuted`, `SendHeld`, `HoldReleased`, `HoldCancelled`).
 
+
+### Deterministic Test Snapshots & Stellar Fork Rehearsal
+
+- **Committed `test_snapshots/`:** Deterministic unit tests in `contracts/tella-policy/src/test.rs` emit Soroban ledger/event snapshots under `contracts/tella-policy/test_snapshots/`. Randomized `proptest!` cases explicitly set `EnvTestConfig { capture_snapshot_at_drop: false }` so `cargo test --workspace` keeps diffs clean and exposes unintended storage, TTL, or CAP-0067 event regressions on PR review.
+- **Testnet Fork Rehearsal (`#[ignore]`):** Before deploying or upgrading on Testnet/Mainnet, capture a live Testnet USDC SAC ledger snapshot and run the ignored rehearsal test against `Env::from_ledger_snapshot_file`:
+  ```bash
+  stellar snapshot create \
+    --network testnet \
+    --address CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA \
+    --output contracts/tella-policy/testnet_usdc_snapshot.json
+
+  TELLA_FORK_SNAPSHOT=contracts/tella-policy/testnet_usdc_snapshot.json \
+    cargo test -p tella-policy fork_rehearsal_against_testnet_usdc_sac_snapshot -- --ignored --nocapture
+  ```
+
 ---
 
 ## 3. Off-Chain Concurrency & Failure-Mode Discipline

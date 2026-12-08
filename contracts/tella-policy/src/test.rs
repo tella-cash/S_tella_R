@@ -6,7 +6,7 @@ use super::*;
 use soroban_sdk::{
     testutils::{
         storage::Persistent as _, Address as _, AuthorizedFunction, AuthorizedInvocation,
-        Events as _, Ledger as _,
+        EnvTestConfig, Events as _, Ledger as _,
     },
     token::{Client as TokenClient, StellarAssetClient},
     Address, Env, Event as _, IntoVal, Symbol,
@@ -22,7 +22,24 @@ fn setup_env() -> (
     Address,
     Address,
 ) {
-    let env = Env::default();
+    setup_env_with_snapshots(true)
+}
+
+fn setup_env_with_snapshots(
+    capture_snapshot_at_drop: bool,
+) -> (
+    Env,
+    Address,
+    Address,
+    Address,
+    Address,
+    Address,
+    Address,
+    Address,
+) {
+    let env = Env::new_with_config(EnvTestConfig {
+        capture_snapshot_at_drop,
+    });
     env.mock_all_auths();
     env.ledger().set_timestamp(1_700_000_000);
 
@@ -182,10 +199,7 @@ fn large_send_hold_escrow_timelock_and_release() {
     assert_eq!(token.balance(&recipient), 0);
 
     // Early release fails with HoldStillLocked
-    assert_eq!(
-        client.try_release_hold(&1),
-        Err(Ok(Error::HoldStillLocked))
-    );
+    assert_eq!(client.try_release_hold(&1), Err(Ok(Error::HoldStillLocked)));
 
     // Advance 24h -> permissionless release succeeds
     env.ledger().set_timestamp(1_700_000_000 + 86_400);
@@ -239,10 +253,7 @@ fn asymmetric_guardian_freeze_blocks_sends_and_hold_release_and_owner_can_cancel
 
     // Even after 24h elapses, frozen account blocks pending hold release!
     env.ledger().set_timestamp(1_700_000_000 + 86_401);
-    assert_eq!(
-        client.try_release_hold(&1),
-        Err(Ok(Error::AccountFrozen))
-    );
+    assert_eq!(client.try_release_hold(&1), Err(Ok(Error::AccountFrozen)));
 
     // Non-owner cannot cancel hold
     assert_eq!(
@@ -325,10 +336,7 @@ fn admin_pause_blocks_sends_and_releases_while_preserving_safe_exit_cancel() {
         Err(Ok(Error::ContractPaused))
     );
     env.ledger().set_timestamp(1_700_000_000 + 86_401);
-    assert_eq!(
-        client.try_release_hold(&1),
-        Err(Ok(Error::ContractPaused))
-    );
+    assert_eq!(client.try_release_hold(&1), Err(Ok(Error::ContractPaused)));
 
     // Safe exit: owner can still cancel their escrowed hold while paused
     client.cancel_hold(&owner, &1);
@@ -356,7 +364,7 @@ mod prop_invariants {
             amount in 1i128..=1_000_000_000i128,
             should_cancel in any::<bool>(),
         ) {
-            let (env, _, owner, recipient, _, _, token_id, contract_id) = setup_env();
+            let (env, _, owner, recipient, _, _, token_id, contract_id) = setup_env_with_snapshots(false);
             let client = TellaPolicyContractClient::new(&env, &contract_id);
             let token = TokenClient::new(&env, &token_id);
 
@@ -393,7 +401,7 @@ mod prop_invariants {
             first in 1i128..=500_000_000i128,
             second in 1i128..=600_000_000i128,
         ) {
-            let (env, _, owner, recipient, _, _, token_id, contract_id) = setup_env();
+            let (env, _, owner, recipient, _, _, token_id, contract_id) = setup_env_with_snapshots(false);
             let client = TellaPolicyContractClient::new(&env, &contract_id);
             let token = TokenClient::new(&env, &token_id);
 
@@ -410,7 +418,7 @@ mod prop_invariants {
         fn prop_frozen_account_never_transfers_out(
             amount in 1i128..=500_000_000i128,
         ) {
-            let (env, _, owner, recipient, guardian, _, token_id, contract_id) = setup_env();
+            let (env, _, owner, recipient, guardian, _, token_id, contract_id) = setup_env_with_snapshots(false);
             let client = TellaPolicyContractClient::new(&env, &contract_id);
             let token = TokenClient::new(&env, &token_id);
 
@@ -422,4 +430,57 @@ mod prop_invariants {
             prop_assert_eq!(token.balance(&recipient), 0);
         }
     }
+}
+
+/// Fork rehearsal against a real Stellar Testnet USDC SAC ledger snapshot.
+///
+/// Generate the snapshot first:
+/// ```bash
+/// stellar snapshot create \
+///   --network testnet \
+///   --address CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA \
+///   --output contracts/tella-policy/testnet_usdc_snapshot.json
+/// ```
+/// Then run:
+/// ```bash
+/// TELLA_FORK_SNAPSHOT=contracts/tella-policy/testnet_usdc_snapshot.json \
+///   cargo test -p tella-policy fork_rehearsal_against_testnet_usdc_sac_snapshot -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "requires live Stellar Testnet ledger snapshot created via `stellar snapshot create`"]
+fn fork_rehearsal_against_testnet_usdc_sac_snapshot() {
+    let snapshot_path = std::env::var("TELLA_FORK_SNAPSHOT")
+        .unwrap_or_else(|_| std::string::String::from("testnet_usdc_snapshot.json"));
+    let env = Env::from_ledger_snapshot_file(&snapshot_path);
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    // Register a fresh SAC token in the forked ledger state and deploy TellaPolicyContract
+    let token_admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(token_admin);
+    let token_id = sac.address();
+    StellarAssetClient::new(&env, &token_id).mint(&owner, &500_000_000i128);
+
+    let contract_id = env.register(TellaPolicyContract, (&admin, &token_id));
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+
+    client.set_policy(
+        &owner,
+        &200_000_000,
+        &400_000_000,
+        &150_000_000,
+        &86_400,
+        &None,
+    );
+    assert_eq!(
+        client.send_or_hold(&owner, &recipient, &100_000_000),
+        SendResult::Executed
+    );
+    assert_eq!(
+        TokenClient::new(&env, &token_id).balance(&recipient),
+        100_000_000
+    );
 }
