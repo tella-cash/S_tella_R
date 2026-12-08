@@ -1,0 +1,38 @@
+# CoinFabrik Scout static analyzer for Stellar Smart Contracts.
+#
+# Runs on contract PRs, weekly schedule, and manual dispatch.
+# Note: coinfabrik/scout:latest currently pins nightly-2025-09-18, which lags
+# soroban-sdk v27 (Protocol 27). `continue-on-error: true` keeps this workflow
+# non-blocking until upstream Scout ships soroban-sdk v27 support, while core
+# Clippy (-D warnings), RustSec audit, and static invariants gate every commit
+# in `.github/workflows/ci.yml`.
+name: CoinFabrik Scout Audit
+
+on:
+  pull_request:
+    paths:
+      - "contracts/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  scout-audit:
+    name: CoinFabrik Scout (Soroban)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run CoinFabrik Scout static analyzer
+        uses: coinfabrik/scout-actions@v3.2
+        continue-on-error: true
+        with:
+          target: .
+          fail_on_error: true
+          comment_pr: ${{ github.event_name == 'pull_request' }}

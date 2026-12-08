@@ -78,18 +78,39 @@ jobs:
             exit 1
           fi
 
-  scout-audit:
-    name: CoinFabrik Scout Security Audit (Soroban)
+  security:
+    name: Contract & Supply-Chain Security Gate
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run CoinFabrik Scout static analyzer
-        uses: coinfabrik/scout-actions@v3
+      - name: RustSec advisory audit (Cargo.lock)
+        uses: rustsec/audit-check@v2
         with:
-          target: .
-          fail_on_error: true
-          comment_pr: ${{ github.event_name == 'pull_request' }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enforce Stellar Protocol 27 contract security invariants
+        run: |
+          CONTRACT="contracts/tella-policy/src/lib.rs"
+          echo "Checking $CONTRACT against 2026 Stellar security invariants..."
+          if grep -nE '\bunsafe\b' "$CONTRACT"; then
+            echo "::error::Disallowed unsafe block found in $CONTRACT"
+            exit 1
+          fi
+          if grep -nE 'env\.events\(\)\.publish\(' "$CONTRACT"; then
+            echo "::error::Deprecated env.events().publish() found; use #[contractevent]"
+            exit 1
+          fi
+          if ! grep -q 'pub fn __constructor' "$CONTRACT"; then
+            echo "::error::Missing atomic CAP-0058 __constructor"
+            exit 1
+          fi
+          if ! grep -q 'owner\.require_auth()' "$CONTRACT"; then
+            echo "::error::Missing outer-layer owner.require_auth()"
+            exit 1
+          fi
+          if ! grep -q 'overflow-checks = true' Cargo.toml; then
+            echo "::error::Missing overflow-checks = true in workspace release profile"
+            exit 1
+          fi
+          echo "All Stellar Protocol 27 static security invariants passed."

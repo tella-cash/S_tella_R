@@ -102,7 +102,7 @@ flowchart LR
 - [x] Bounded loops / O(1) ledger footprint per invocation
 - [x] Structured `#[contractevent]` structs on all state mutations
 - [x] Gated SEP-49 `upgrade()` + emergency `pause()` with safe-exit `cancel_hold`
-- [x] CoinFabrik Scout (`coinfabrik/scout-actions@v3`) + `cargo clippy -D warnings` static analysis enforced in `.github/workflows/ci.yml`
+- [x] `cargo clippy -D warnings`, RustSec advisory audit (`rustsec/audit-check@v2`), and Stellar Protocol 27 static security invariants enforced on every push in `.github/workflows/ci.yml`, plus CoinFabrik Scout (`coinfabrik/scout-actions@v3.2`) wired in `.github/workflows/scout.yml`
 - [ ] **Tranche 2 Gate (Pre-Scale):** Soroban Audit Bank external firm review and OpenZeppelin Monitor runtime alerts on Mainnet
 
 ---
