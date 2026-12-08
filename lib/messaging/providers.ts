@@ -165,7 +165,7 @@ export const PROVIDERS: Record<MessageProvider, Provider> = {
   telegram: {
     id: "telegram",
     label: "Telegram",
-    selfEnrolling: false,
+    selfEnrolling: true,
     freezeSource: "telegram",
     normalizeId: (raw) => raw,
     returnUrl: () => {

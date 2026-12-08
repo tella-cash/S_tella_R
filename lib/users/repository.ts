@@ -1,5 +1,5 @@
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { upsertChannel } from "@/lib/messaging/channels";
+import { findChannel, upsertChannel } from "@/lib/messaging/channels";
 import type { tellaUser, WhatsAppChannel } from "@/lib/supabase/types";
 
 /**
@@ -93,6 +93,87 @@ export async function findOrCreateUser({
 
   const createdUser = created as tellaUser;
   await recordChannel(createdUser.id, channel, whatsappNumber, true, profileName);
+
+  return { user: createdUser, isNew: true };
+}
+
+/**
+ * Resolve an inbound Telegram chat_id to a user, creating a standalone
+ * Telegram-first account if the chat is not yet linked to any tella wallet.
+ *
+ * Stores a synthetic `telegram:<chatId>` key in the legacy `whatsapp_number`
+ * column so unique-key invariants hold without colliding with WhatsApp E.164
+ * numbers, while recording the real verified primary `telegram` channel row in
+ * `tella_user_channel` (which `lib/messaging/notify.ts` reads first).
+ */
+export async function findOrCreateTelegramUser({
+  chatId,
+  displayName,
+}: {
+  chatId: string;
+  displayName?: string | null;
+}): Promise<{ user: tellaUser; isNew: boolean }> {
+  const existingChannel = await findChannel("telegram", chatId);
+  if (existingChannel?.verified_at) {
+    const existingUser = await findUserById(existingChannel.user_id);
+    if (existingUser) {
+      return { user: existingUser, isNew: false };
+    }
+  }
+
+  const supabase = getSupabaseAdmin();
+  const syntheticKey = `telegram:${chatId}`;
+
+  const { data: existingByKey, error: lookupError } = await supabase
+    .from("tella_users")
+    .select("*")
+    .eq("whatsapp_number", syntheticKey)
+    .maybeSingle();
+
+  if (lookupError) {
+    throw new Error(`findOrCreateTelegramUser lookup failed: ${lookupError.message}`, {
+      cause: lookupError,
+    });
+  }
+
+  if (existingByKey) {
+    const user = existingByKey as tellaUser;
+    await upsertChannel({
+      userId: user.id,
+      provider: "telegram",
+      externalId: chatId,
+      isPrimary: true,
+      verified: true,
+      ...(displayName ? { displayName } : {}),
+    });
+    return { user, isNew: false };
+  }
+
+  const { data: created, error: createError } = await supabase
+    .from("tella_users")
+    .insert({
+      whatsapp_number: syntheticKey,
+      whatsapp_channel: "meta",
+      onboarding_step: "awaiting_name",
+    })
+    .select()
+    .single();
+
+  if (createError) {
+    throw new Error(`findOrCreateTelegramUser insert failed: ${createError.message}`, {
+      cause: createError,
+    });
+  }
+
+  const createdUser = created as tellaUser;
+  await upsertChannel({
+    userId: createdUser.id,
+    provider: "telegram",
+    externalId: chatId,
+    isPrimary: true,
+    verified: true,
+    ...(displayName ? { displayName } : {}),
+  });
 
   return { user: createdUser, isNew: true };
 }

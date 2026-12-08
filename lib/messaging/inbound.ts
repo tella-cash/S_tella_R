@@ -1,6 +1,6 @@
 import type { tellaUser } from "@/lib/supabase/types";
 import { handleIncomingMessage, type HandlerResult } from "@/lib/agent/handler";
-import { findOrCreateUser, findUserById } from "@/lib/users/repository";
+import { findOrCreateUser, findOrCreateTelegramUser, findUserById } from "@/lib/users/repository";
 import { findChannel } from "./channels";
 import { claimMessage, releaseMessage, type MessageProvider } from "./processed-messages";
 import { providerFor, type Provider } from "./providers";
@@ -138,12 +138,15 @@ async function resolveUser(
   profileName?: string | null,
 ): Promise<{ user: tellaUser; isNew: boolean } | null> {
   if (provider.selfEnrolling) {
+    if (provider.id === "telegram") {
+      return findOrCreateTelegramUser({
+        chatId: externalId,
+        displayName: profileName,
+      });
+    }
     return findOrCreateUser({
       whatsappNumber: externalId,
       profileName,
-      // Only WhatsApp providers are self-enrolling, and the column's CHECK
-      // constraint (migration 0002) only admits those two, so this cast is
-      // exactly as narrow as the branch it sits in.
       channel: provider.id as "twilio" | "meta",
     });
   }

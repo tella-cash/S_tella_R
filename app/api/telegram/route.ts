@@ -114,6 +114,7 @@ export async function POST(request: Request) {
         externalId: inbound.chatId,
         text: inbound.text,
         messageId: inbound.messageId,
+        profileName: inbound.username,
       });
     } catch (err) {
       console.error("[telegram] inbound failed", { id: inbound.messageId, err });
