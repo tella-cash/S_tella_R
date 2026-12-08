@@ -484,7 +484,8 @@ impl TellaPolicyContract {
 
             // Effects before external interaction.
             set_persistent(&env, &DataKey::Hold(hold_id), &hold);
-            token_client.transfer(&owner, &env.current_contract_address(), &amount);
+            let contract_address = env.current_contract_address();
+            token_client.transfer(&owner, &contract_address, &amount);
 
             SendHeld {
                 owner,

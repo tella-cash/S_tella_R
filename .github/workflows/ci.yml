@@ -59,6 +59,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Lint Rust contract with Clippy
+        run: cargo clippy --workspace --lib -- -D warnings
+
       - name: Run contract unit tests
         run: cargo test --workspace --lib --locked
 
@@ -74,3 +77,19 @@ jobs:
             echo "::error::WASM exceeds 128 KB Stellar limit ($SIZE bytes)"
             exit 1
           fi
+
+  scout-audit:
+    name: CoinFabrik Scout Security Audit (Soroban)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run CoinFabrik Scout static analyzer
+        uses: coinfabrik/scout-actions@v3
+        with:
+          target: contracts/tella-policy
+          fail_on_error: true
+          comment_pr: ${{ github.event_name == 'pull_request' }}

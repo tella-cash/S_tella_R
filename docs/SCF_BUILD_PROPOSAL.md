@@ -102,7 +102,8 @@ flowchart LR
 - [x] Bounded loops / O(1) ledger footprint per invocation
 - [x] Structured `#[contractevent]` structs on all state mutations
 - [x] Gated SEP-49 `upgrade()` + emergency `pause()` with safe-exit `cancel_hold`
-- [ ] **Tranche 2 Gate (Pre-Mainnet):** Clean `cargo scout-audit` (CoinFabrik Scout) + OpenZeppelin Security Detectors in CI, Soroban Audit Bank external review, and OpenZeppelin Monitor runtime alerts on Mainnet
+- [x] CoinFabrik Scout (`coinfabrik/scout-actions@v3`) + `cargo clippy -D warnings` static analysis enforced in `.github/workflows/ci.yml`
+- [ ] **Tranche 2 Gate (Pre-Scale):** Soroban Audit Bank external firm review and OpenZeppelin Monitor runtime alerts on Mainnet
 
 ---
 
