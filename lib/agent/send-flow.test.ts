@@ -20,8 +20,17 @@ import {
   parseSendReply,
   beneficiaryChoices,
   isSendFlowPayload,
+  recipientPrompt,
+  recipientPromptWithAmount,
 } from "./send-flow";
-import { encodeChoiceData, titleForCallbackData, QUICK_CHOICES } from "./menus";
+import { classifyRecipient } from "./parse-send";
+import {
+  encodeChoiceData,
+  titleForCallbackData,
+  QUICK_CHOICES,
+  TELEGRAM_SEND_METHOD_CHOICES,
+  WHATSAPP_SEND_METHOD_CHOICES,
+} from "./menus";
 import type { Beneficiary } from "@/lib/supabase/types";
 
 let passed = 0;
@@ -121,6 +130,14 @@ const SLOTS: Array<[string, string | null, string | null]> = [
     null,
     "GDJBUPILZLX6VWTSG7SCUT4EDUW4OYQ54W2PRWSL2HJKRAKDIQ3LIXAS",
   ],
+  // Telegram @username recipients — never split or drop the @username.
+  ["@amara", null, "@amara"],
+  ["@amara_123", null, "@amara_123"],
+  ["5 to @amara", "5", "@amara"],
+  ["5 @amara", "5", "@amara"],
+  ["5 usdc to @amara", "5", "@amara"],
+  ["send 5 to @amara", "5", "@amara"],
+  ["@amara 5", "5", "@amara"],
   // Empty.
   ["", null, null],
   ["   ", null, null],
@@ -235,6 +252,132 @@ const many = Array.from({ length: 25 }, (_, i) => beneficiary(`Person ${i}`, `b$
 check("caps how many saved names are offered", beneficiaryChoices(many).length === 8);
 check("offers nothing when nothing is saved", beneficiaryChoices([]).length === 0);
 
+
+/* ---------- classifyRecipient for Telegram @username ---------- */
+
+const tgLower = classifyRecipient("@amara");
+check(
+  "classifies @amara as telegram_username",
+  tgLower.kind === "telegram_username" && tgLower.username === "amara",
+  `got ${JSON.stringify(tgLower)}`,
+);
+
+const tgMixed = classifyRecipient("  @Amara_99  ");
+check(
+  "normalizes @username case and trims whitespace",
+  tgMixed.kind === "telegram_username" && tgMixed.username === "amara_99",
+  `got ${JSON.stringify(tgMixed)}`,
+);
+
+/* ---------- separated send-method choices round-trip ---------- */
+
+check(
+  "TELEGRAM_SEND_METHOD_CHOICES exposes @username and wallet address options",
+  TELEGRAM_SEND_METHOD_CHOICES.map((c) => c.title).join("|") ===
+    "By @username|By wallet address",
+);
+
+check(
+  "WHATSAPP_SEND_METHOD_CHOICES exposes phone number and wallet address options",
+  WHATSAPP_SEND_METHOD_CHOICES.map((c) => c.title).join("|") ===
+    "By phone number|By wallet address",
+);
+
+for (const c of TELEGRAM_SEND_METHOD_CHOICES) {
+  const data = encodeChoiceData(c);
+  check(
+    `telegram send-method choice round-trips: ${c.title}`,
+    data === c.id && titleForCallbackData(data!) === c.title,
+    `data=${JSON.stringify(data)}`,
+  );
+}
+
+for (const c of WHATSAPP_SEND_METHOD_CHOICES) {
+  const data = encodeChoiceData(c);
+  check(
+    `whatsapp send-method choice round-trips: ${c.title}`,
+    data === c.id && titleForCallbackData(data!) === c.title,
+    `data=${JSON.stringify(data)}`,
+  );
+}
+
+/* ---------- channel-tailored recipient prompts ---------- */
+
+const tgSaved = recipientPrompt(true, "telegram");
+const tgFresh = recipientPrompt(false, "telegram");
+const metaSaved = recipientPrompt(true, "meta");
+const metaFresh = recipientPrompt(false, "meta");
+const twilioSaved = recipientPrompt(true, "twilio");
+const twilioFresh = recipientPrompt(false, "twilio");
+
+check(
+  "recipientPrompt(true, telegram) mentions @username and not phone number",
+  tgSaved.includes("@username") &&
+    tgSaved.includes("Tap a saved name") &&
+    !tgSaved.toLowerCase().includes("phone number"),
+);
+check(
+  "recipientPrompt(false, telegram) mentions @username and wallet address",
+  tgFresh.includes("@username") &&
+    tgFresh.includes("Stellar wallet address") &&
+    !tgFresh.toLowerCase().includes("phone number"),
+);
+check(
+  "recipientPrompt(true, meta) mentions phone number and not @username",
+  metaSaved.includes("phone number") &&
+    metaSaved.includes("Tap a saved name") &&
+    !metaSaved.includes("@username"),
+);
+check(
+  "recipientPrompt(false, meta) mentions phone number with country code",
+  metaFresh.includes("phone number with the country code") &&
+    !metaFresh.includes("@username"),
+);
+check(
+  "recipientPrompt(true, twilio) matches meta copy",
+  twilioSaved === metaSaved,
+);
+check(
+  "recipientPrompt(false, twilio) matches meta copy",
+  twilioFresh === metaFresh,
+);
+
+const tgAmtSaved = recipientPromptWithAmount("10", true, "telegram");
+const tgAmtFresh = recipientPromptWithAmount("10", false, "telegram");
+const metaAmtSaved = recipientPromptWithAmount("10", true, "meta");
+const metaAmtFresh = recipientPromptWithAmount("10", false, "meta");
+const twilioAmtSaved = recipientPromptWithAmount("10", true, "twilio");
+const twilioAmtFresh = recipientPromptWithAmount("10", false, "twilio");
+
+check(
+  "recipientPromptWithAmount(telegram, saved) includes amount and @username",
+  tgAmtSaved.startsWith("10 USDC to who?") &&
+    tgAmtSaved.includes("@username") &&
+    !tgAmtSaved.toLowerCase().includes("phone number"),
+);
+check(
+  "recipientPromptWithAmount(telegram, fresh) includes amount and @username example",
+  tgAmtFresh.startsWith("10 USDC to who?") &&
+    tgAmtFresh.includes("@amara") &&
+    !tgAmtFresh.toLowerCase().includes("phone number"),
+);
+check(
+  "recipientPromptWithAmount(meta, saved) includes amount and phone number",
+  metaAmtSaved.startsWith("10 USDC to who?") &&
+    metaAmtSaved.includes("phone number") &&
+    !metaAmtSaved.includes("@username"),
+);
+check(
+  "recipientPromptWithAmount(meta, fresh) includes amount and country code hint",
+  metaAmtFresh.startsWith("10 USDC to who?") &&
+    metaAmtFresh.includes("phone number with the country code") &&
+    !metaAmtFresh.includes("@username"),
+);
+check(
+  "recipientPromptWithAmount(twilio) matches meta copy for saved and fresh",
+  twilioAmtSaved === metaAmtSaved && twilioAmtFresh === metaAmtFresh,
+);
+
 const total =
   ACCEPTED.length +
   REJECTED.length +
@@ -243,8 +386,10 @@ const total =
   3 +
   QUICK_CHOICES.length +
   DYNAMIC_LABELS.length +
-  // The six standalone checks below the loops.
-  6;
+  TELEGRAM_SEND_METHOD_CHOICES.length +
+  WHATSAPP_SEND_METHOD_CHOICES.length +
+  // The standalone checks below the loops (6 original + 15 new).
+  21;
 
 console.log(`send-flow: ${passed}/${total} passed`);
 if (failures.length) {
