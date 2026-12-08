@@ -1,5 +1,5 @@
 import type { DashboardData, DayPoint, FunnelStage } from "@/lib/analytics/queries";
-import { isMainnet } from "@/lib/wallet/network";
+import { getAdminNetworkStatus } from "@/lib/admin/network-status";
 
 /**
  * The dashboard, rendered server-side as plain HTML and SVG.
@@ -30,6 +30,7 @@ export function Dashboard({
   email: string;
 }) {
   const { headline, funnel, daily, channels, security } = data;
+  const stellar = getAdminNetworkStatus();
 
   return (
     <div className="min-h-screen bg-surface-50 px-5 py-10 sm:px-8">
@@ -68,16 +69,51 @@ export function Dashboard({
         {/* Stated once, at the top, rather than annotated on every figure.
             On testnet the behaviour is real and the money is not, and a
             reader should not have to infer that from context. */}
-        <p className="rounded-2xl border border-ink-200/70 bg-surface-0 px-4 py-3 text-sm text-ink-500">
-          {isMainnet() ? (
-            <>All amounts are <strong className="text-ink-900">Stellar mainnet USDC</strong>.</>
-          ) : (
-            <>
-              All amounts are <strong className="text-ink-900">Stellar testnet USDC</strong>.
-              Transaction counts and user behaviour are real; the balances are not.
-            </>
-          )}
-        </p>
+        <div className="flex flex-col gap-3 rounded-2xl border border-ink-200/70 bg-surface-0 px-4 py-3 text-sm text-ink-500 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span
+              className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                stellar.isMainnet
+                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+              }`}
+            >
+              {stellar.badgeLabel}
+            </span>
+            <span>
+              {stellar.isMainnet ? (
+                <>
+                  All amounts are <strong className="text-ink-900">Stellar mainnet USDC</strong> (
+                  <code className="text-xs text-ink-600">{stellar.network}</code>).
+                </>
+              ) : (
+                <>
+                  All amounts are <strong className="text-ink-900">Stellar testnet USDC</strong> (
+                  <code className="text-xs text-ink-600">{stellar.network}</code>). Transaction
+                  counts and user behaviour are real; the balances are not.
+                </>
+              )}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2 text-xs">
+            <span className="uppercase tracking-[0.12em] text-ink-400">tella-policy</span>
+            {stellar.policyContract.contractId && stellar.policyContract.explorerUrl ? (
+              <a
+                href={stellar.policyContract.explorerUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded-lg border border-ink-200/80 px-2 py-1 font-mono text-ink-900 underline decoration-ink-300 underline-offset-2 hover:border-ink-400"
+                title={stellar.policyContract.contractId}
+              >
+                {`${stellar.policyContract.contractId.slice(0, 6)}…${stellar.policyContract.contractId.slice(-6)}`}
+              </a>
+            ) : (
+              <span className="rounded-lg border border-ink-200/80 px-2 py-1 font-mono text-ink-500">
+                pending_deploy
+              </span>
+            )}
+          </div>
+        </div>
 
         <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <Stat label="Users" value={headline.users} sub={`+${headline.newThisWeek} this week`} />
