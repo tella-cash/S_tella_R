@@ -24,6 +24,166 @@ import {
  * So the cascade below is the feature, not housekeeping.
  */
 
+export interface OnChainMirrorResult {
+  attempted: boolean;
+  mirrored: boolean;
+  txHash?: string;
+  skippedReason?: "disabled" | "missing_wallet" | "missing_secret";
+  error?: string;
+}
+
+export interface OnChainMirrorDeps {
+  isEnabled?: typeof isPolicyContractExecutionEnabled;
+  findUserById?: typeof findUserById;
+  invokePolicyFreeze?: typeof invokePolicyFreeze;
+  invokePolicyUnfreeze?: typeof invokePolicyUnfreeze;
+  raiseAlert?: typeof raiseAlert;
+  logger?: Pick<Console, "log" | "error">;
+}
+
+/**
+ * Best-effort on-chain freeze mirror to `TellaPolicyContract.freeze(owner, caller)`.
+ * Never throws so the already-committed off-chain Postgres freeze always completes;
+ * on RPC degradation it logs and emits a structured alert for operator reconciliation.
+ */
+export async function mirrorAccountFreezeOnChain({
+  userId,
+  source,
+  deps = {},
+}: {
+  userId: string;
+  source: FreezeSource;
+  deps?: OnChainMirrorDeps;
+}): Promise<OnChainMirrorResult> {
+  const checkEnabled = deps.isEnabled ?? isPolicyContractExecutionEnabled;
+  const loadUser = deps.findUserById ?? findUserById;
+  const runFreeze = deps.invokePolicyFreeze ?? invokePolicyFreeze;
+  const notifyAlert = deps.raiseAlert ?? raiseAlert;
+  const logger = deps.logger ?? console;
+
+  if (!checkEnabled()) {
+    return { attempted: false, mirrored: false, skippedReason: "disabled" };
+  }
+
+  let walletAddress: string | null = null;
+  try {
+    const user = await loadUser(userId);
+    if (!user?.wallet_address) {
+      return { attempted: false, mirrored: false, skippedReason: "missing_wallet" };
+    }
+    walletAddress = user.wallet_address;
+    if (!user.stellar_secret_ciphertext) {
+      return { attempted: false, mirrored: false, skippedReason: "missing_secret" };
+    }
+
+    const res = await runFreeze({
+      ownerAddress: user.wallet_address,
+      callerAddress: user.wallet_address,
+      callerSecretCiphertext: user.stellar_secret_ciphertext,
+    });
+    logger.log("[freeze] mirrored freeze on-chain", {
+      userId,
+      walletAddress: user.wallet_address,
+      txHash: res.txHash,
+    });
+    return { attempted: true, mirrored: true, txHash: res.txHash };
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    logger.error("[freeze] on-chain freeze mirror failed", {
+      userId,
+      walletAddress,
+      source,
+      error: errorMessage,
+    });
+    notifyAlert({
+      kind: "account_frozen",
+      message:
+        "Account frozen in Postgres, but on-chain tella-policy freeze failed. Reconcile manually.",
+      context: {
+        action: "freeze",
+        source,
+        userId,
+        walletAddress,
+        reconciliationRequired: true,
+        error: errorMessage,
+      },
+      force: true,
+    });
+    return { attempted: true, mirrored: false, error: errorMessage };
+  }
+}
+
+/**
+ * Best-effort on-chain unfreeze mirror to `TellaPolicyContract.unfreeze(owner)`.
+ * Never throws so the already-committed off-chain Postgres unfreeze always completes;
+ * on RPC degradation it logs and emits a structured alert for operator reconciliation.
+ */
+export async function mirrorAccountUnfreezeOnChain({
+  userId,
+  source,
+  deps = {},
+}: {
+  userId: string;
+  source: FreezeSource;
+  deps?: OnChainMirrorDeps;
+}): Promise<OnChainMirrorResult> {
+  const checkEnabled = deps.isEnabled ?? isPolicyContractExecutionEnabled;
+  const loadUser = deps.findUserById ?? findUserById;
+  const runUnfreeze = deps.invokePolicyUnfreeze ?? invokePolicyUnfreeze;
+  const notifyAlert = deps.raiseAlert ?? raiseAlert;
+  const logger = deps.logger ?? console;
+
+  if (!checkEnabled()) {
+    return { attempted: false, mirrored: false, skippedReason: "disabled" };
+  }
+
+  let walletAddress: string | null = null;
+  try {
+    const user = await loadUser(userId);
+    if (!user?.wallet_address) {
+      return { attempted: false, mirrored: false, skippedReason: "missing_wallet" };
+    }
+    walletAddress = user.wallet_address;
+    if (!user.stellar_secret_ciphertext) {
+      return { attempted: false, mirrored: false, skippedReason: "missing_secret" };
+    }
+
+    const res = await runUnfreeze({
+      ownerAddress: user.wallet_address,
+      secretCiphertext: user.stellar_secret_ciphertext,
+    });
+    logger.log("[freeze] mirrored unfreeze on-chain", {
+      userId,
+      walletAddress: user.wallet_address,
+      txHash: res.txHash,
+    });
+    return { attempted: true, mirrored: true, txHash: res.txHash };
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    logger.error("[freeze] on-chain unfreeze mirror failed", {
+      userId,
+      walletAddress,
+      source,
+      error: errorMessage,
+    });
+    notifyAlert({
+      kind: "account_unfrozen",
+      message:
+        "Account unfrozen in Postgres, but on-chain tella-policy unfreeze failed. Reconcile manually.",
+      context: {
+        action: "unfreeze",
+        source,
+        userId,
+        walletAddress,
+        reconciliationRequired: true,
+        error: errorMessage,
+      },
+      force: true,
+    });
+    return { attempted: true, mirrored: false, error: errorMessage };
+  }
+}
+
 export interface FreezeResult {
   /** Confirm links invalidated by this freeze. Surfaced to the user. */
   cancelledSends: number;
@@ -134,31 +294,8 @@ export async function freezeAccount({
 
   // Best-effort on-chain freeze mirror when TellaPolicyContract is enabled.
   // Off-chain Postgres freeze is already committed and never rolled back if
-  // Stellar RPC is temporarily degraded; failures raise a loud operator alert.
-  if (isPolicyContractExecutionEnabled()) {
-    try {
-      const user = await findUserById(userId);
-      if (user?.wallet_address && user.stellar_secret_ciphertext) {
-        const res = await invokePolicyFreeze({
-          ownerAddress: user.wallet_address,
-          callerAddress: user.wallet_address,
-          callerSecretCiphertext: user.stellar_secret_ciphertext,
-        });
-        console.log("[freeze] mirrored freeze on-chain", {
-          userId,
-          txHash: res.txHash,
-        });
-      }
-    } catch (err) {
-      console.error("[freeze] on-chain freeze mirror failed", { userId, err });
-      raiseAlert({
-        kind: "account_frozen",
-        message: "Account frozen in Postgres, but on-chain tella-policy freeze failed. Reconcile manually.",
-        context: { source, userId },
-        force: true,
-      });
-    }
-  }
+  // Stellar RPC is temporarily degraded; failures raise a structured operator alert.
+  await mirrorAccountFreezeOnChain({ userId, source });
 
   if (changed) {
     raiseAlert({
@@ -235,28 +372,8 @@ export async function unfreezeAccount({
   if (error) throw new Error(`unfreezeAccount failed: ${error.message}`);
 
   const changed = (data ?? []).length > 0;
-  if (changed && isPolicyContractExecutionEnabled()) {
-    try {
-      const user = await findUserById(userId);
-      if (user?.wallet_address && user.stellar_secret_ciphertext) {
-        const res = await invokePolicyUnfreeze({
-          ownerAddress: user.wallet_address,
-          secretCiphertext: user.stellar_secret_ciphertext,
-        });
-        console.log("[freeze] mirrored unfreeze on-chain", {
-          userId,
-          txHash: res.txHash,
-        });
-      }
-    } catch (err) {
-      console.error("[freeze] on-chain unfreeze mirror failed", { userId, err });
-      raiseAlert({
-        kind: "account_unfrozen",
-        message: "Account unfrozen in Postgres, but on-chain tella-policy unfreeze failed. Reconcile manually.",
-        context: { source, userId },
-        force: true,
-      });
-    }
+  if (changed) {
+    await mirrorAccountUnfreezeOnChain({ userId, source });
   }
 
   if (changed) {

@@ -3,11 +3,21 @@
  * Run with `pnpm test`. Exits non-zero on any failure.
  */
 
-import { getPolicyContractId, usdcToStroops } from "./policy-contract";
+import { scValToNative } from "@stellar/stellar-sdk";
+import {
+  buildPolicyFreezeCallSpec,
+  buildPolicyUnfreezeCallSpec,
+  getPolicyContractId,
+  usdcToStroops,
+} from "./policy-contract";
 import { stellarRpcUrl, usdcSacAddress } from "./network";
 
 const SAMPLE_CONTRACT =
   "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75";
+const SAMPLE_OWNER =
+  "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+const SAMPLE_GUARDIAN =
+  "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 
 function withEnv<T>(env: Record<string, string | undefined>, fn: () => T): T {
   const saved: Record<string, string | undefined> = {};
@@ -104,6 +114,73 @@ const CHECKS: Check[] = [
       ) &&
       withEnv({ STELLAR_NETWORK: "TESTNET", STELLAR_USDC_SAC_ADDRESS: undefined }, () =>
         usdcSacAddress().startsWith("CBIEL"),
+      ),
+  ],
+  [
+    "buildPolicyFreezeCallSpec builds freeze(owner, caller) ScVal arguments",
+    () => {
+      const spec = buildPolicyFreezeCallSpec({
+        ownerAddress: SAMPLE_OWNER,
+        callerAddress: SAMPLE_OWNER,
+      });
+      return (
+        spec.method === "freeze" &&
+        spec.signerAddress === SAMPLE_OWNER &&
+        spec.args.length === 2 &&
+        scValToNative(spec.args[0]) === SAMPLE_OWNER &&
+        scValToNative(spec.args[1]) === SAMPLE_OWNER
+      );
+    },
+  ],
+  [
+    "buildPolicyFreezeCallSpec supports guardian caller distinct from owner",
+    () => {
+      const spec = buildPolicyFreezeCallSpec({
+        ownerAddress: SAMPLE_OWNER,
+        callerAddress: SAMPLE_GUARDIAN,
+      });
+      return (
+        spec.method === "freeze" &&
+        spec.signerAddress === SAMPLE_GUARDIAN &&
+        spec.args.length === 2 &&
+        scValToNative(spec.args[0]) === SAMPLE_OWNER &&
+        scValToNative(spec.args[1]) === SAMPLE_GUARDIAN
+      );
+    },
+  ],
+  [
+    "buildPolicyFreezeCallSpec rejects invalid owner or caller address",
+    () =>
+      throws(() =>
+        buildPolicyFreezeCallSpec({
+          ownerAddress: "not-a-stellar-key",
+          callerAddress: SAMPLE_OWNER,
+        }),
+      ) &&
+      throws(() =>
+        buildPolicyFreezeCallSpec({
+          ownerAddress: SAMPLE_OWNER,
+          callerAddress: "bad-caller",
+        }),
+      ),
+  ],
+  [
+    "buildPolicyUnfreezeCallSpec builds unfreeze(owner) ScVal argument",
+    () => {
+      const spec = buildPolicyUnfreezeCallSpec({ ownerAddress: SAMPLE_OWNER });
+      return (
+        spec.method === "unfreeze" &&
+        spec.signerAddress === SAMPLE_OWNER &&
+        spec.args.length === 1 &&
+        scValToNative(spec.args[0]) === SAMPLE_OWNER
+      );
+    },
+  ],
+  [
+    "buildPolicyUnfreezeCallSpec rejects invalid owner address",
+    () =>
+      throws(() =>
+        buildPolicyUnfreezeCallSpec({ ownerAddress: "invalid-address" }),
       ),
   ],
 ];

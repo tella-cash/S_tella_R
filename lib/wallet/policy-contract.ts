@@ -204,6 +204,51 @@ export async function invokePolicySendOrHold({
   });
 }
 
+export interface PolicyContractCallSpec {
+  method: "freeze" | "unfreeze";
+  signerAddress: string;
+  args: xdr.ScVal[];
+}
+
+function assertValidStellarAddress(address: string, fieldName: string): string {
+  const trimmed = address.trim();
+  if (!StrKey.isValidEd25519PublicKey(trimmed) && !StrKey.isValidContract(trimmed)) {
+    throw new Error(`Invalid Stellar ${fieldName}: "${address}"`);
+  }
+  return trimmed;
+}
+
+/** Builds validated Stellar RPC call arguments for `TellaPolicyContract.freeze(owner, caller)`. */
+export function buildPolicyFreezeCallSpec({
+  ownerAddress,
+  callerAddress,
+}: {
+  ownerAddress: string;
+  callerAddress: string;
+}): PolicyContractCallSpec {
+  const owner = assertValidStellarAddress(ownerAddress, "ownerAddress");
+  const caller = assertValidStellarAddress(callerAddress, "callerAddress");
+  return {
+    method: "freeze",
+    signerAddress: caller,
+    args: [new Address(owner).toScVal(), new Address(caller).toScVal()],
+  };
+}
+
+/** Builds validated Stellar RPC call arguments for `TellaPolicyContract.unfreeze(owner)`. */
+export function buildPolicyUnfreezeCallSpec({
+  ownerAddress,
+}: {
+  ownerAddress: string;
+}): PolicyContractCallSpec {
+  const owner = assertValidStellarAddress(ownerAddress, "ownerAddress");
+  return {
+    method: "unfreeze",
+    signerAddress: owner,
+    args: [new Address(owner).toScVal()],
+  };
+}
+
 /** Mirrors an account freeze to `TellaPolicyContract.freeze(owner, caller)`. */
 export async function invokePolicyFreeze({
   ownerAddress,
@@ -214,14 +259,12 @@ export async function invokePolicyFreeze({
   callerAddress: string;
   callerSecretCiphertext: string;
 }): Promise<{ txHash: string; outcome: unknown }> {
+  const spec = buildPolicyFreezeCallSpec({ ownerAddress, callerAddress });
   return submitPolicyContractCall({
-    signerAddress: callerAddress,
+    signerAddress: spec.signerAddress,
     secretCiphertext: callerSecretCiphertext,
-    method: "freeze",
-    args: [
-      new Address(ownerAddress).toScVal(),
-      new Address(callerAddress).toScVal(),
-    ],
+    method: spec.method,
+    args: spec.args,
   });
 }
 
@@ -233,11 +276,12 @@ export async function invokePolicyUnfreeze({
   ownerAddress: string;
   secretCiphertext: string;
 }): Promise<{ txHash: string; outcome: unknown }> {
+  const spec = buildPolicyUnfreezeCallSpec({ ownerAddress });
   return submitPolicyContractCall({
-    signerAddress: ownerAddress,
+    signerAddress: spec.signerAddress,
     secretCiphertext,
-    method: "unfreeze",
-    args: [new Address(ownerAddress).toScVal()],
+    method: spec.method,
+    args: spec.args,
   });
 }
 
