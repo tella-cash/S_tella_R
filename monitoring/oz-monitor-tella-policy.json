@@ -1,0 +1,50 @@
+{
+  "name": "tella-policy-mainnet-security-monitor",
+  "paused": false,
+  "networks": [
+    "stellar_mainnet"
+  ],
+  "addresses": [
+    {
+      "address": "CBZAPWINBEP3OD5OJGF53R5FHTHDPRMU5ANA3YEKLIQBIPB42DEGMFX5",
+      "contract_spec": "tella-policy"
+    }
+  ],
+  "match_conditions": {
+    "functions": [],
+    "events": [
+      {
+        "signature": "ContractPausedEvent",
+        "expression": null
+      },
+      {
+        "signature": "ContractUpgradedEvent",
+        "expression": null
+      },
+      {
+        "signature": "AccountFrozenEvent",
+        "expression": null
+      }
+    ],
+    "transactions": []
+  },
+  "trigger_conditions": [],
+  "triggers": [
+    "tella_oz_monitor_webhook"
+  ],
+  "trigger_definitions": {
+    "tella_oz_monitor_webhook": {
+      "name": "Tella Internal OZ Monitor Receiver",
+      "trigger_type": "webhook",
+      "config": {
+        "url": "${TELLA_APP_URL}/api/internal/oz-monitor",
+        "method": "POST",
+        "secret": "${OZ_MONITOR_WEBHOOK_SECRET}",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer ${OZ_MONITOR_WEBHOOK_SECRET}"
+        }
+      }
+    }
+  }
+}
