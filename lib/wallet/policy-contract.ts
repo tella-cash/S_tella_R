@@ -54,6 +54,46 @@ export interface OnChainPolicy {
   guardian: string | null;
 }
 
+export type PolicySendOutcome =
+  | { kind: "executed" }
+  | { kind: "held"; holdId: string };
+
+/**
+ * Thrown when Stellar RPC returns a definite contract rejection (as opposed
+ * to a timeout, 5xx, or dropped connection whose on-chain fate is unknown).
+ */
+export class PolicyContractRejectedError extends Error {
+  readonly txHash?: string;
+  constructor(message: string, txHash?: string) {
+    super(message);
+    this.name = "PolicyContractRejectedError";
+    this.txHash = txHash;
+  }
+}
+
+/**
+ * Decodes `TellaPolicyContract::send_or_hold`'s `SendResult` (`Executed` or
+ * `Held(u64)`) from `scValToNative` output into a typed outcome.
+ */
+export function parsePolicySendOutcome(outcome: unknown): PolicySendOutcome {
+  if (Array.isArray(outcome) && outcome[0] === "Held" && outcome[1] !== undefined) {
+    return { kind: "held", holdId: String(outcome[1]) };
+  }
+  if (outcome && typeof outcome === "object") {
+    const rec = outcome as Record<string, unknown>;
+    if (rec.tag === "Held" && Array.isArray(rec.values) && rec.values[0] !== undefined) {
+      return { kind: "held", holdId: String(rec.values[0]) };
+    }
+    if (rec.Held !== undefined) {
+      return { kind: "held", holdId: String(rec.Held) };
+    }
+    if (rec.hold_id !== undefined) {
+      return { kind: "held", holdId: String(rec.hold_id) };
+    }
+  }
+  return { kind: "executed" };
+}
+
 export function getDeploymentManifest(): DeploymentManifest {
   return (isMainnet() ? mainnetManifest : testnetManifest) as DeploymentManifest;
 }
@@ -133,10 +173,19 @@ async function submitPolicyContractCall({
 
   const sent = await server.sendTransaction(prepared);
   if (sent.status === "ERROR") {
-    throw new Error(`Policy contract ${method} sendTransaction failed: ${sent.hash}`);
+    throw new PolicyContractRejectedError(
+      `Policy contract ${method} sendTransaction failed: ${sent.hash}`,
+      sent.hash,
+    );
   }
 
   const final = await server.pollTransaction(sent.hash);
+  if (final.status === rpc.Api.GetTransactionStatus.FAILED) {
+    throw new PolicyContractRejectedError(
+      `Policy contract ${method} failed on-chain: ${sent.hash}`,
+      sent.hash,
+    );
+  }
   if (final.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
     throw new Error(
       `Policy contract ${method} did not succeed (${final.status}): ${sent.hash}`,
@@ -190,9 +239,14 @@ export async function invokePolicySendOrHold({
   secretCiphertext: string;
   toAddress: string;
   amountUsdc: string;
-}): Promise<{ txHash: string; outcome: unknown }> {
+}): Promise<{
+  txHash: string;
+  outcome: unknown;
+  parsedOutcome: PolicySendOutcome;
+  holdId: string | null;
+}> {
   const stroops = usdcToStroops(amountUsdc);
-  return submitPolicyContractCall({
+  const res = await submitPolicyContractCall({
     signerAddress: ownerAddress,
     secretCiphertext,
     method: "send_or_hold",
@@ -202,6 +256,12 @@ export async function invokePolicySendOrHold({
       nativeToScVal(stroops, { type: "i128" }),
     ],
   });
+  const parsedOutcome = parsePolicySendOutcome(res.outcome);
+  return {
+    ...res,
+    parsedOutcome,
+    holdId: parsedOutcome.kind === "held" ? parsedOutcome.holdId : null,
+  };
 }
 
 /** Mirrors an account freeze to `TellaPolicyContract.freeze(owner, caller)`. */

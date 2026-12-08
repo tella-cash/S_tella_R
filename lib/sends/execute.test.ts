@@ -1,21 +1,17 @@
 /**
- * Tests for the pure parts of the send path. Runner-free — run with
- * `pnpm test`. Exits non-zero on any failure.
- *
- * The classification below decides whether a user is told "your balance is
- * unchanged" or "I can't tell whether that went through". Getting it wrong
- * in the safe direction costs a balance check; getting it wrong in the
- * other direction means telling someone their money didn't move when it
- * did, and they send again. That asymmetry is the whole design here, so
- * these cases are worth pinning down.
+ * Tests for the pure parts of the send path and performTransfer routing.
+ * Runner-free — run with `pnpm test`. Exits non-zero on any failure.
  */
 
 import {
   isAmbiguousFailure,
   formatSendResultForChat,
   sendFailureStatus,
+  performTransfer,
 } from "./execute";
+import { PolicyContractRejectedError } from "@/lib/wallet/policy-contract";
 import { TransactionFailedError } from "@stellar/stellar-sdk";
+import type { SendPayload } from "@/lib/supabase/types";
 
 /** A TransactionFailedError, without needing a real Horizon response object. */
 function transactionFailed(resultCode: string): TransactionFailedError {
@@ -41,7 +37,6 @@ function check(name: string, actual: unknown, expected: unknown) {
 
 /* ---------- isAmbiguousFailure ---------- */
 
-// Definite rejections: Horizon relayed a real verdict from stellar-core.
 check(
   "op_underfunded is a definite rejection",
   isAmbiguousFailure(transactionFailed("tx_failed")),
@@ -57,9 +52,12 @@ check(
   isAmbiguousFailure(transactionFailed("tx_insufficient_fee")),
   false,
 );
+check(
+  "PolicyContractRejectedError is a definite rejection",
+  isAmbiguousFailure(new PolicyContractRejectedError("ExceedsDailyLimit", "txhash-1")),
+  false,
+);
 
-// Ambiguous: no verdict ever arrived, so the transaction may still have
-// reached the network.
 check("a generic Horizon 5xx is ambiguous", isAmbiguousFailure({ response: { status: 500 } }), true);
 check("a rate limit is ambiguous", isAmbiguousFailure({ response: { status: 429 } }), true);
 check("timeout with no response is ambiguous", isAmbiguousFailure(new Error("ETIMEDOUT")), true);
@@ -129,9 +127,190 @@ check("an inactive wallet is 409", sendFailureStatus("wallet_inactive"), 409);
 check("a definite transfer failure is 502", sendFailureStatus("transfer_failed"), 502);
 check("an ambiguous transfer failure is 502", sendFailureStatus("transfer_unknown"), 502);
 
-const total = passed + failures.length;
-console.log(`execute: ${passed}/${total} passed`);
-if (failures.length) {
-  console.error("\nFailures:\n" + failures.join("\n"));
-  process.exit(1);
+/* ---------- performTransfer: policy contract vs classic fallback ---------- */
+
+const SAMPLE_PAYLOAD: SendPayload = {
+  amount: "25.00",
+  amountNgn: "40000",
+  token: "USDC",
+  recipientName: "Ada",
+  recipientAddress: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+  recipientUserId: null,
+  recipientWhatsappNumber: null,
+};
+
+const BASE_ARGS = {
+  userId: "user-1",
+  sendId: "send-1",
+  fromAddress: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+  secretCiphertext: "ciphertext",
+  transactionRowId: "tx-row-1",
+  payload: SAMPLE_PAYLOAD,
+};
+
+async function runTransferTests() {
+  const origFlag = process.env.STELLAR_USE_POLICY_CONTRACT;
+  delete process.env.STELLAR_USE_POLICY_CONTRACT;
+
+  try {
+    // 1. Contract-enabled mode (immediate execution)
+    {
+      let policyCalled = 0;
+      let classicCalled = 0;
+      let completed: { txHash: string; operationId: string } | null = null;
+
+      const res = await performTransfer(BASE_ARGS, {
+        getPolicyContractId: () => "CCLQQY5T4EL4X63EBIYVU72Q4XW2WDNZGCVIUQW6PKPSNHDMU6YLGW4L",
+        invokePolicySendOrHold: async () => {
+          policyCalled++;
+          return {
+            txHash: "policy-tx-hash-1",
+            outcome: ["Executed"],
+            parsedOutcome: { kind: "executed" },
+            holdId: null,
+          };
+        },
+        buildSignedPayment: async () => {
+          classicCalled++;
+          return "XDR";
+        },
+        completeStellarSend: async (_rowId, data) => {
+          completed = data;
+        },
+      });
+
+      check("contract-enabled mode calls invokePolicySendOrHold", policyCalled, 1);
+      check("contract-enabled mode skips classic payment", classicCalled, 0);
+      check("contract-enabled mode returns policy_contract route", res, {
+        ok: true,
+        transactionId: "policy-tx-hash-1",
+        holdId: null,
+        route: "policy_contract",
+      });
+      check("contract-enabled mode records txHash", completed, {
+        txHash: "policy-tx-hash-1",
+        operationId: "policy-tx-hash-1",
+      });
+    }
+
+    // 2. Contract-enabled mode (on-chain hold returning hold_id)
+    {
+      let completed: { txHash: string; operationId: string } | null = null;
+
+      const res = await performTransfer(BASE_ARGS, {
+        getPolicyContractId: () => "CCLQQY5T4EL4X63EBIYVU72Q4XW2WDNZGCVIUQW6PKPSNHDMU6YLGW4L",
+        invokePolicySendOrHold: async () => ({
+          txHash: "policy-hold-tx-2",
+          outcome: ["Held", BigInt(99)],
+          parsedOutcome: { kind: "held", holdId: "99" },
+          holdId: "99",
+        }),
+        completeStellarSend: async (_rowId, data) => {
+          completed = data;
+        },
+      });
+
+      check("contract-enabled hold returns holdId and txHash", res, {
+        ok: true,
+        transactionId: "policy-hold-tx-2",
+        holdId: "99",
+        route: "policy_contract",
+      });
+      check("contract-enabled hold records hold_id in operationId", completed, {
+        txHash: "policy-hold-tx-2",
+        operationId: "policy-hold:99:policy-hold-tx-2",
+      });
+    }
+
+    // 3. Classic fallback when getPolicyContractId() returns null
+    {
+      let policyCalled = 0;
+      let attachedXdr = "";
+      let completed: { txHash: string; operationId: string } | null = null;
+
+      const res = await performTransfer(BASE_ARGS, {
+        getPolicyContractId: () => null,
+        invokePolicySendOrHold: async () => {
+          policyCalled++;
+          throw new Error("should not be called");
+        },
+        buildSignedPayment: async () => "SIGNED_XDR_ENVELOPE",
+        attachStellarTxXdr: async (_rowId, xdr) => {
+          attachedXdr = xdr;
+        },
+        submitSignedPayment: async () => ({
+          txHash: "classic-tx-hash-3",
+          operationId: "classic-op-3",
+        }),
+        completeStellarSend: async (_rowId, data) => {
+          completed = data;
+        },
+      });
+
+      check("classic fallback does not invoke policy contract", policyCalled, 0);
+      check("classic fallback persists XDR before submission", attachedXdr, "SIGNED_XDR_ENVELOPE");
+      check("classic fallback returns classic route", res, {
+        ok: true,
+        transactionId: "classic-tx-hash-3",
+        holdId: null,
+        route: "classic",
+      });
+      check("classic fallback records Horizon txHash and operationId", completed, {
+        txHash: "classic-tx-hash-3",
+        operationId: "classic-op-3",
+      });
+    }
+
+    // 4. Definite policy contract rejection -> reason: failed, no transfer_unknown alert
+    {
+      let alerts = 0;
+      const res = await performTransfer(BASE_ARGS, {
+        getPolicyContractId: () => "CCLQQY5T4EL4X63EBIYVU72Q4XW2WDNZGCVIUQW6PKPSNHDMU6YLGW4L",
+        invokePolicySendOrHold: async () => {
+          throw new PolicyContractRejectedError("AccountFrozen", "failed-tx-4");
+        },
+        raiseAlert: () => {
+          alerts++;
+        },
+      });
+
+      check("definite policy rejection classifies as failed", res, {
+        ok: false,
+        reason: "failed",
+      });
+      check("definite policy rejection does not raise transfer_unknown alert", alerts, 0);
+    }
+
+    // 5. Ambiguous RPC timeout -> reason: unknown, raises transfer_unknown alert
+    {
+      let alerts = 0;
+      const res = await performTransfer(BASE_ARGS, {
+        getPolicyContractId: () => "CCLQQY5T4EL4X63EBIYVU72Q4XW2WDNZGCVIUQW6PKPSNHDMU6YLGW4L",
+        invokePolicySendOrHold: async () => {
+          throw new Error("ETIMEDOUT");
+        },
+        raiseAlert: () => {
+          alerts++;
+        },
+      });
+
+      check("ambiguous RPC timeout classifies as unknown", res, {
+        ok: false,
+        reason: "unknown",
+      });
+      check("ambiguous RPC timeout raises transfer_unknown alert", alerts, 1);
+    }
+  } finally {
+    if (origFlag === undefined) delete process.env.STELLAR_USE_POLICY_CONTRACT;
+    else process.env.STELLAR_USE_POLICY_CONTRACT = origFlag;
+  }
 }
+
+runTransferTests().then(() => {
+  const total = passed + failures.length;
+  console.log(`execute: ${passed}/${total} passed`);
+  if (failures.length) {
+    console.error("\nFailures:\n" + failures.join("\n"));
+    process.exit(1);
+  }
+});
