@@ -85,6 +85,43 @@ const CHECKS: Check[] = [
       localDecodeFallback("").intent === "UNKNOWN" &&
       localDecodeFallback("what is the weather in lagos").intent === "UNKNOWN",
   ],
+  [
+    "recognizes hold cancellation variations as CANCEL",
+    () =>
+      localDecodeFallback("cancel hold").intent === "CANCEL" &&
+      localDecodeFallback("please cancel the hold").intent === "CANCEL" &&
+      localDecodeFallback("cancel hold #42").intent === "CANCEL" &&
+      localDecodeFallback("cancel pending hold 7!").intent === "CANCEL" &&
+      localDecodeFallback("stop the transfer").intent === "CANCEL",
+  ],
+  [
+    "recognizes spend-limit and policy queries as SECURITY",
+    () =>
+      localDecodeFallback("what is my daily limit?").intent === "SECURITY" &&
+      localDecodeFallback("check my spending limit").intent === "SECURITY" &&
+      localDecodeFallback("what are the policy limits and hold threshold?").intent === "SECURITY" &&
+      localDecodeFallback("how does the timelock work?").intent === "SECURITY",
+  ],
+  [
+    "recognizes send-history variations as HISTORY",
+    () =>
+      localDecodeFallback("show my send history").intent === "HISTORY" &&
+      localDecodeFallback("view recent transfers").intent === "HISTORY" &&
+      localDecodeFallback("list past sends").intent === "HISTORY",
+  ],
+  [
+    "recognizes help and options variations as HELP",
+    () =>
+      localDecodeFallback("show options").intent === "HELP" &&
+      localDecodeFallback("what are the available commands?").intent === "HELP",
+  ],
+  [
+    "stays conservative on SEND with multi-word prose recipients",
+    () => {
+      const out = localDecodeFallback("pay 100 usdc to the coffee shop downstairs");
+      return out.intent === "SEND" && out.recipient === null && out.amount === "100";
+    },
+  ],
 ];
 
 let passed = 0;
