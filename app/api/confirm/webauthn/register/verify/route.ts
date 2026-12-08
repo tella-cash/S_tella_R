@@ -13,6 +13,7 @@ import {
   consumeChallenge,
   saveCredential,
 } from "@/lib/webauthn/repository";
+import { notifyUser } from "@/lib/messaging/notify";
 
 export const dynamic = "force-dynamic";
 
@@ -95,6 +96,23 @@ export async function POST(request: Request) {
     transports: credential.transports ?? null,
     deviceLabel: deviceLabelFromRequest(request),
   });
+
+  // Notify the user in chat that their biometrics / passkey are now stored.
+  try {
+    await notifyUser({
+      user: ctx.user,
+      body: [
+        "🔐 Face ID / biometrics saved to your tella wallet!",
+        "",
+        "You can now approve future USDC transfers with one tap.",
+      ].join("\n"),
+    });
+  } catch (err) {
+    console.error("[webauthn] enrollment notice failed", {
+      userId: ctx.user.id,
+      err,
+    });
+  }
 
   return completeConfirmedSend(ctx);
 }

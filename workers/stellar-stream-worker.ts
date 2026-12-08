@@ -175,11 +175,18 @@ async function runHorizonStream(): Promise<void> {
 async function main() {
   const eventSource = process.env.STELLAR_EVENT_SOURCE?.trim().toLowerCase();
   const contractId = getPolicyContractId();
-  if (
-    (eventSource === "rpc" || process.env.STELLAR_USE_POLICY_CONTRACT === "true") &&
-    contractId
-  ) {
-    await runRpcEventPoller(contractId);
+
+  if (eventSource === "horizon") {
+    await runHorizonStream();
+    return;
+  }
+
+  if (contractId && (eventSource === "both" || eventSource === "rpc" || process.env.STELLAR_USE_POLICY_CONTRACT === "true")) {
+    // Run BOTH the Stellar RPC getEvents poller (tella-policy contract sends &
+    // hold releases) AND the Horizon USDC-filtered stream (external USDC
+    // deposits from exchanges/wallets) in parallel. /api/internal/stellar-payment
+    // deduplicates by operationId so recipients always get one instant alert.
+    await Promise.all([runRpcEventPoller(contractId), runHorizonStream()]);
     return;
   }
 

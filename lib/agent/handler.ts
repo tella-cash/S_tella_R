@@ -58,6 +58,8 @@ import {
   QUICK_CHOICES,
   MENU_CHOICES,
   FREEZE_CHOICES,
+  TELEGRAM_SEND_METHOD_CHOICES,
+  WHATSAPP_SEND_METHOD_CHOICES,
   type Choice,
 } from "@/lib/agent/menus";
 import {
@@ -1038,6 +1040,41 @@ async function advanceSendFlow({
     // after the amount question costs two and makes the user retype both.
     const classified = classifyRecipient(recipient);
 
+    if (classified.kind === "telegram_username") {
+      const handle = `@${classified.username}`;
+      const matched = await findUserByTelegramUsername(classified.username);
+      if (!matched) {
+        await remember("recipient", known ? { amount: known } : {});
+        return {
+          reply: [
+            `No Tella wallet is linked to ${handle} yet 👀`,
+            "",
+            "Ask them to start @TellaStellarBot first, or tap *By wallet address* to paste their Stellar G... address directly.",
+          ].join("\n"),
+          choices:
+            origin === "telegram"
+              ? TELEGRAM_SEND_METHOD_CHOICES
+              : WHATSAPP_SEND_METHOD_CHOICES,
+        };
+      }
+      if (matched.id === user.id) {
+        await remember("recipient", known ? { amount: known } : {});
+        return {
+          reply: "That's your own Telegram username — pick someone else to send to.",
+          choices:
+            origin === "telegram"
+              ? TELEGRAM_SEND_METHOD_CHOICES
+              : WHATSAPP_SEND_METHOD_CHOICES,
+        };
+      }
+      if (!gateWalletReady(matched).ok || !matched.wallet_address) {
+        await remember("recipient", known ? { amount: known } : {});
+        return {
+          reply: `${matched.profile_name ?? handle} hasn't finished activating their wallet yet. Try again in a moment.`,
+        };
+      }
+    }
+
     if (classified.kind === "invalid_phone") {
       await remember("recipient", known ? { amount: known } : {});
       return {
@@ -1095,12 +1132,17 @@ async function advanceSendFlow({
     };
   }
 
-  const choices = beneficiaryChoices(saved);
+  const methodChoices =
+    origin === "telegram"
+      ? TELEGRAM_SEND_METHOD_CHOICES
+      : WHATSAPP_SEND_METHOD_CHOICES;
+  const savedChoices = beneficiaryChoices(saved);
+  const choices = [...methodChoices, ...savedChoices];
   return {
     reply: known
-      ? recipientPromptWithAmount(known, choices.length > 0, origin)
-      : recipientPrompt(choices.length > 0, origin),
-    ...(choices.length > 0 ? { choices } : {}),
+      ? recipientPromptWithAmount(known, savedChoices.length > 0, origin)
+      : recipientPrompt(savedChoices.length > 0, origin),
+    choices,
   };
 }
 
@@ -1218,6 +1260,37 @@ async function handleSendFlowResponse({
         pendingId: pending.id,
       });
     }
+  }
+
+  // Handle separated send-method buttons ("By @username", "By phone number",
+  // "By wallet address") without treating the button label as a recipient.
+  const lowerMethod = trimmed.toLowerCase();
+  if (lowerMethod === "by @username") {
+    return {
+      reply: [
+        "Type their Telegram *@username* (for example `@amara`).",
+        "",
+        "I'll verify right away if a Tella wallet is linked to that username.",
+      ].join("\n"),
+    };
+  }
+  if (lowerMethod === "by phone number") {
+    return {
+      reply: [
+        "Type their WhatsApp phone number with country code (for example `+234 801 234 5678`).",
+        "",
+        "I'll verify right away if a Tella wallet is linked to that number.",
+      ].join("\n"),
+    };
+  }
+  if (lowerMethod === "by wallet address") {
+    return {
+      reply: [
+        "Paste their Stellar wallet address (starting with *G...*).",
+        "",
+        "I'll recognize the wallet automatically.",
+      ].join("\n"),
+    };
   }
 
   const slots = savedWhole

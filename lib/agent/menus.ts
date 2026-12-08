@@ -51,11 +51,25 @@ export const FREEZE_CHOICES: Choice[] = [
   { id: "cancel", title: "Not now" },
 ];
 
+/** Separated recipient-type selector for Telegram guided sends. */
+export const TELEGRAM_SEND_METHOD_CHOICES: Choice[] = [
+  { id: "send_by_username", title: "By @username" },
+  { id: "send_by_wallet", title: "By wallet address" },
+];
+
+/** Separated recipient-type selector for WhatsApp guided sends. */
+export const WHATSAPP_SEND_METHOD_CHOICES: Choice[] = [
+  { id: "send_by_phone", title: "By phone number" },
+  { id: "send_by_wallet", title: "By wallet address" },
+];
+
 /** Every choice this app can render, for the inbound title lookup. */
 export const ALL_CHOICES: Choice[] = [
   ...QUICK_CHOICES,
   ...MENU_CHOICES,
   ...FREEZE_CHOICES,
+  ...TELEGRAM_SEND_METHOD_CHOICES,
+  ...WHATSAPP_SEND_METHOD_CHOICES,
 ];
 
 /**
