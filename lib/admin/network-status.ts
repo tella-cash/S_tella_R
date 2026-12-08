@@ -22,12 +22,14 @@ export function explorerContractUrl(contractId: string): string {
  * Resolves the active Stellar network badge and `tella-policy` contract
  * deployment status for `/admin` and `/api/admin/stats`.
  */
-export function getAdminNetworkStatus(): AdminNetworkStatus {
+export function getAdminNetworkStatus(deps?: {
+  resolveContractId?: () => string | null;
+}): AdminNetworkStatus {
   const network = stellarNetwork();
   const mainnet = isMainnet();
   let contractId: string | null = null;
   try {
-    contractId = getPolicyContractId();
+    contractId = (deps?.resolveContractId ?? getPolicyContractId)();
   } catch {
     contractId = null;
   }

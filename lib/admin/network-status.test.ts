@@ -24,7 +24,7 @@ const origNetwork = process.env.STELLAR_NETWORK;
 const origPolicy = process.env.STELLAR_POLICY_CONTRACT_ID;
 
 try {
-  // 1. Default testnet with no override (manifest may be empty or deployed)
+  // 1. Default testnet
   delete process.env.STELLAR_NETWORK;
   delete process.env.STELLAR_POLICY_CONTRACT_ID;
   const defStatus = getAdminNetworkStatus();
@@ -44,10 +44,16 @@ try {
     `https://stellar.expert/explorer/testnet/contract/${VALID_CONTRACT}`,
   );
 
-  // 3. Mainnet with empty contract ID -> pending_deploy
+  // 3. Testnet with empty contractId -> pending_deploy
+  const testnetPending = getAdminNetworkStatus({ resolveContractId: () => null });
+  check("testnet pending_deploy status", testnetPending.policyContract.status, "pending_deploy");
+  check("testnet pending_deploy contractId is null", testnetPending.policyContract.contractId, null);
+  check("testnet pending_deploy explorerUrl is null", testnetPending.policyContract.explorerUrl, null);
+
+  // 4. Mainnet with empty contract ID -> pending_deploy
   process.env.STELLAR_NETWORK = "PUBLIC";
   delete process.env.STELLAR_POLICY_CONTRACT_ID;
-  const mainnetPending = getAdminNetworkStatus();
+  const mainnetPending = getAdminNetworkStatus({ resolveContractId: () => null });
   check("mainnet network is PUBLIC", mainnetPending.network, "PUBLIC");
   check("mainnet badge label is Mainnet", mainnetPending.badgeLabel, "Mainnet");
   check("mainnet isMainnet is true", mainnetPending.isMainnet, true);
@@ -55,7 +61,7 @@ try {
   check("mainnet undeployed contractId is null", mainnetPending.policyContract.contractId, null);
   check("mainnet undeployed explorerUrl is null", mainnetPending.policyContract.explorerUrl, null);
 
-  // 4. Mainnet with explicit deployed contract ID
+  // 5. Mainnet with explicit deployed contract ID
   process.env.STELLAR_POLICY_CONTRACT_ID = VALID_CONTRACT;
   const mainnetDeployed = getAdminNetworkStatus();
   check("mainnet deployed status is deployed", mainnetDeployed.policyContract.status, "deployed");
@@ -65,7 +71,7 @@ try {
     `https://stellar.expert/explorer/public/contract/${VALID_CONTRACT}`,
   );
 
-  // 5. Malformed STELLAR_POLICY_CONTRACT_ID degrades safely to pending_deploy
+  // 6. Malformed STELLAR_POLICY_CONTRACT_ID degrades safely to pending_deploy
   process.env.STELLAR_POLICY_CONTRACT_ID = "NOT_A_CONTRACT";
   const malformed = getAdminNetworkStatus();
   check("malformed contract override degrades to pending_deploy", malformed.policyContract.status, "pending_deploy");
