@@ -90,6 +90,6 @@ jobs:
       - name: Run CoinFabrik Scout static analyzer
         uses: coinfabrik/scout-actions@v3
         with:
-          target: contracts/tella-policy
+          target: .
           fail_on_error: true
           comment_pr: ${{ github.event_name == 'pull_request' }}
