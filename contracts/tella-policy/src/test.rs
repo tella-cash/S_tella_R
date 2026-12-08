@@ -182,10 +182,7 @@ fn large_send_hold_escrow_timelock_and_release() {
     assert_eq!(token.balance(&recipient), 0);
 
     // Early release fails with HoldStillLocked
-    assert_eq!(
-        client.try_release_hold(&1),
-        Err(Ok(Error::HoldStillLocked))
-    );
+    assert_eq!(client.try_release_hold(&1), Err(Ok(Error::HoldStillLocked)));
 
     // Advance 24h -> permissionless release succeeds
     env.ledger().set_timestamp(1_700_000_000 + 86_400);
@@ -239,10 +236,7 @@ fn asymmetric_guardian_freeze_blocks_sends_and_hold_release_and_owner_can_cancel
 
     // Even after 24h elapses, frozen account blocks pending hold release!
     env.ledger().set_timestamp(1_700_000_000 + 86_401);
-    assert_eq!(
-        client.try_release_hold(&1),
-        Err(Ok(Error::AccountFrozen))
-    );
+    assert_eq!(client.try_release_hold(&1), Err(Ok(Error::AccountFrozen)));
 
     // Non-owner cannot cancel hold
     assert_eq!(
@@ -325,10 +319,7 @@ fn admin_pause_blocks_sends_and_releases_while_preserving_safe_exit_cancel() {
         Err(Ok(Error::ContractPaused))
     );
     env.ledger().set_timestamp(1_700_000_000 + 86_401);
-    assert_eq!(
-        client.try_release_hold(&1),
-        Err(Ok(Error::ContractPaused))
-    );
+    assert_eq!(client.try_release_hold(&1), Err(Ok(Error::ContractPaused)));
 
     // Safe exit: owner can still cancel their escrowed hold while paused
     client.cancel_hold(&owner, &1);
@@ -421,5 +412,210 @@ mod prop_invariants {
             prop_assert_eq!(res, Err(Ok(Error::AccountFrozen)));
             prop_assert_eq!(token.balance(&recipient), 0);
         }
+    }
+}
+
+#[test]
+fn batch_send_executes_atomically_with_auth_tree_events_and_ttl() {
+    let (env, _, owner, r1, _, _, token_id, contract_id) = setup_env();
+    let r2 = Address::generate(&env);
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+
+    client.set_policy(&owner, &500_000_000, &1_000_000_000, &0, &86_400, &None);
+
+    let mut recipients = soroban_sdk::Vec::new(&env);
+    recipients.push_back(BatchRecipient {
+        to: r1.clone(),
+        amount: 120_000_000,
+    });
+    recipients.push_back(BatchRecipient {
+        to: r2.clone(),
+        amount: 180_000_000,
+    });
+
+    let before_owner = token.balance(&owner);
+    let total = client.batch_send(&owner, &recipients);
+    assert_eq!(total, 300_000_000);
+
+    // Verify exact outer-layer + nested SAC transfer auth tree
+    assert_eq!(
+        env.auths(),
+        std::vec![(
+            owner.clone(),
+            AuthorizedInvocation {
+                function: AuthorizedFunction::Contract((
+                    contract_id.clone(),
+                    Symbol::new(&env, "batch_send"),
+                    (&owner, &recipients).into_val(&env),
+                )),
+                sub_invocations: std::vec![
+                    AuthorizedInvocation {
+                        function: AuthorizedFunction::Contract((
+                            token_id.clone(),
+                            Symbol::new(&env, "transfer"),
+                            (&owner, &r1, 120_000_000i128).into_val(&env),
+                        )),
+                        sub_invocations: std::vec![],
+                    },
+                    AuthorizedInvocation {
+                        function: AuthorizedFunction::Contract((
+                            token_id.clone(),
+                            Symbol::new(&env, "transfer"),
+                            (&owner, &r2, 180_000_000i128).into_val(&env),
+                        )),
+                        sub_invocations: std::vec![],
+                    },
+                ],
+            },
+        )]
+    );
+
+    assert_eq!(token.balance(&r1), 120_000_000);
+    assert_eq!(token.balance(&r2), 180_000_000);
+    assert_eq!(token.balance(&owner), before_owner - total);
+    assert_eq!(client.get_daily_spend(&owner).spent, total);
+
+    let ttl = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::DailySpend(owner.clone()))
+    });
+    assert!(ttl > 0);
+}
+
+#[test]
+fn batch_send_rejects_invalid_size_caps_and_frozen_account() {
+    let (env, _, owner, r1, guardian, _, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    client.set_policy(
+        &owner,
+        &200_000_000,
+        &300_000_000,
+        &0,
+        &86_400,
+        &Some(guardian.clone()),
+    );
+
+    // Empty batch rejected
+    let empty: soroban_sdk::Vec<BatchRecipient> = soroban_sdk::Vec::new(&env);
+    assert_eq!(
+        client.try_batch_send(&owner, &empty),
+        Err(Ok(Error::InvalidBatchSize))
+    );
+
+    // > 10 recipients rejected
+    let mut too_many = soroban_sdk::Vec::new(&env);
+    for _ in 0..11 {
+        too_many.push_back(BatchRecipient {
+            to: Address::generate(&env),
+            amount: 1_000_000,
+        });
+    }
+    assert_eq!(
+        client.try_batch_send(&owner, &too_many),
+        Err(Ok(Error::InvalidBatchSize))
+    );
+
+    // Sum exceeding single-tx cap rejected
+    let mut over_single = soroban_sdk::Vec::new(&env);
+    over_single.push_back(BatchRecipient {
+        to: r1.clone(),
+        amount: 150_000_000,
+    });
+    over_single.push_back(BatchRecipient {
+        to: Address::generate(&env),
+        amount: 60_000_000,
+    });
+    assert_eq!(
+        client.try_batch_send(&owner, &over_single),
+        Err(Ok(Error::ExceedsSingleLimit))
+    );
+
+    // Frozen account rejected
+    client.freeze(&owner, &guardian);
+    let mut one = soroban_sdk::Vec::new(&env);
+    one.push_back(BatchRecipient {
+        to: r1,
+        amount: 10_000_000,
+    });
+    assert_eq!(
+        client.try_batch_send(&owner, &one),
+        Err(Ok(Error::AccountFrozen))
+    );
+}
+
+#[test]
+fn simulate_batch_send_reports_caps_without_mutating_state() {
+    let (env, _, owner, r1, _, _, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+    client.set_policy(&owner, &500_000_000, &600_000_000, &0, &86_400, &None);
+
+    let mut recipients = soroban_sdk::Vec::new(&env);
+    recipients.push_back(BatchRecipient {
+        to: r1.clone(),
+        amount: 200_000_000,
+    });
+    recipients.push_back(BatchRecipient {
+        to: Address::generate(&env),
+        amount: 100_000_000,
+    });
+
+    let before_owner = token.balance(&owner);
+    let sim = client.simulate_batch_send(&owner, &recipients);
+    assert!(sim.allowed);
+    assert_eq!(sim.total_amount, 300_000_000);
+    assert_eq!(sim.remaining_daily_after, 300_000_000);
+    assert_eq!(sim.error_code, 0);
+    // State unchanged
+    assert_eq!(token.balance(&owner), before_owner);
+    assert_eq!(client.get_daily_spend(&owner).spent, 0);
+
+    // Now test failure simulation (exceeds single cap)
+    let mut over = soroban_sdk::Vec::new(&env);
+    over.push_back(BatchRecipient {
+        to: r1,
+        amount: 550_000_000,
+    });
+    let fail_sim = client.simulate_batch_send(&owner, &over);
+    assert!(!fail_sim.allowed);
+    assert_eq!(fail_sim.error_code, Error::ExceedsSingleLimit as u32);
+}
+
+proptest::proptest! {
+    #[test]
+    fn proptest_batch_send_conserves_total_supply(
+        amounts in proptest::collection::vec(1i128..=50_000_000i128, 1..=10)
+    ) {
+        let (env, _, owner, _, _, _, token_id, contract_id) = setup_env();
+        let client = TellaPolicyContractClient::new(&env, &contract_id);
+        let token = TokenClient::new(&env, &token_id);
+
+        client.set_policy(&owner, &1_000_000_000, &2_000_000_000, &0, &86_400, &None);
+
+        let before_owner = token.balance(&owner);
+        let mut recipients = soroban_sdk::Vec::new(&env);
+        let mut dests = std::vec::Vec::new();
+        let mut expected_total: i128 = 0;
+
+        for amt in amounts {
+            let dest = Address::generate(&env);
+            dests.push((dest.clone(), amt));
+            recipients.push_back(BatchRecipient { to: dest, amount: amt });
+            expected_total += amt;
+        }
+
+        let returned = client.batch_send(&owner, &recipients);
+        proptest::prop_assert_eq!(returned, expected_total);
+        proptest::prop_assert_eq!(before_owner - token.balance(&owner), expected_total);
+        proptest::prop_assert_eq!(client.get_daily_spend(&owner).spent, expected_total);
+        let mut received_sum: i128 = 0;
+        for (dest, amt) in dests {
+            let bal = token.balance(&dest);
+            proptest::prop_assert_eq!(bal, amt);
+            received_sum += bal;
+        }
+        proptest::prop_assert_eq!(received_sum, expected_total);
     }
 }

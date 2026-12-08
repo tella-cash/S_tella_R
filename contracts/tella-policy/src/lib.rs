@@ -25,7 +25,8 @@
 //! - Timelocks rely on `env.ledger().timestamp()`, never on storage TTL expiry.
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN,
+    Env, Vec,
 };
 
 const LEDGERS_PER_DAY: u32 = 17_280;
@@ -36,6 +37,7 @@ const PERSISTENT_BUMP_AMOUNT: u32 = LEDGERS_PER_DAY * 120;
 
 const DAILY_WINDOW_SECS: u64 = 86_400;
 const MAX_HOLD_DURATION_SECS: u64 = 7 * 86_400;
+const MAX_BATCH_RECIPIENTS: u32 = 10;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -107,6 +109,22 @@ pub enum SendResult {
     Held(u64),
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchRecipient {
+    pub to: Address,
+    pub amount: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchDryRunResult {
+    pub allowed: bool,
+    pub total_amount: i128,
+    pub remaining_daily_after: i128,
+    pub error_code: u32,
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -123,6 +141,7 @@ pub enum Error {
     HoldStillLocked = 10,
     Overflow = 11,
     ContractPaused = 12,
+    InvalidBatchSize = 13,
 }
 
 #[contractevent]
@@ -215,6 +234,15 @@ pub struct ContractUpgradedEvent {
     pub new_wasm_hash: BytesN<32>,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchTransferExecuted {
+    #[topic]
+    pub owner: Address,
+    pub count: u32,
+    pub total_amount: i128,
+}
+
 fn bump_instance(env: &Env) {
     env.storage()
         .instance()
@@ -227,9 +255,11 @@ fn set_persistent<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
     val: &V,
 ) {
     env.storage().persistent().set(key, val);
-    env.storage()
-        .persistent()
-        .extend_ttl(key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+    env.storage().persistent().extend_ttl(
+        key,
+        PERSISTENT_LIFETIME_THRESHOLD,
+        PERSISTENT_BUMP_AMOUNT,
+    );
 }
 
 fn default_policy() -> SpendPolicy {
@@ -434,14 +464,14 @@ impl TellaPolicyContract {
 
         let now = env.ledger().timestamp();
         let spend_key = DataKey::DailySpend(owner.clone());
-        let mut window: DailySpendWindow = env
-            .storage()
-            .persistent()
-            .get(&spend_key)
-            .unwrap_or(DailySpendWindow {
-                window_start: now,
-                spent: 0,
-            });
+        let mut window: DailySpendWindow =
+            env.storage()
+                .persistent()
+                .get(&spend_key)
+                .unwrap_or(DailySpendWindow {
+                    window_start: now,
+                    spent: 0,
+                });
 
         if now.saturating_sub(window.window_start) >= DAILY_WINDOW_SECS {
             window.window_start = now;
@@ -586,6 +616,167 @@ impl TellaPolicyContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    /// Executes an atomic bounded multi-recipient transfer (1..=10 recipients) while enforcing
+    /// freeze state, single-tx cap, and rolling 24h daily cap.
+    pub fn batch_send(
+        env: Env,
+        owner: Address,
+        recipients: Vec<BatchRecipient>,
+    ) -> Result<i128, Error> {
+        owner.require_auth();
+        require_not_paused(&env)?;
+
+        let count = recipients.len();
+        if count == 0 || count > MAX_BATCH_RECIPIENTS {
+            return Err(Error::InvalidBatchSize);
+        }
+
+        if Self::is_frozen(env.clone(), owner.clone()) {
+            return Err(Error::AccountFrozen);
+        }
+
+        let token_id = read_token(&env)?;
+        let policy = Self::get_policy(env.clone(), owner.clone());
+
+        let mut total: i128 = 0;
+        for item in recipients.iter() {
+            if item.amount <= 0 {
+                return Err(Error::InvalidAmount);
+            }
+            if policy.max_single > 0 && item.amount > policy.max_single {
+                return Err(Error::ExceedsSingleLimit);
+            }
+            total = total.checked_add(item.amount).ok_or(Error::Overflow)?;
+        }
+
+        if policy.max_single > 0 && total > policy.max_single {
+            return Err(Error::ExceedsSingleLimit);
+        }
+
+        let now = env.ledger().timestamp();
+        let spend_key = DataKey::DailySpend(owner.clone());
+        let mut window: DailySpendWindow =
+            env.storage()
+                .persistent()
+                .get(&spend_key)
+                .unwrap_or(DailySpendWindow {
+                    window_start: now,
+                    spent: 0,
+                });
+
+        if now.saturating_sub(window.window_start) >= DAILY_WINDOW_SECS {
+            window.window_start = now;
+            window.spent = 0;
+        }
+
+        let next_spent = window.spent.checked_add(total).ok_or(Error::Overflow)?;
+        if policy.daily_limit > 0 && next_spent > policy.daily_limit {
+            return Err(Error::ExceedsDailyLimit);
+        }
+
+        // Effects before external token transfers.
+        window.spent = next_spent;
+        set_persistent(&env, &spend_key, &window);
+        bump_instance(&env);
+
+        let token_client = token::Client::new(&env, &token_id);
+        for item in recipients.iter() {
+            token_client.transfer(&owner, &item.to, &item.amount);
+            SendExecuted {
+                owner: owner.clone(),
+                to: item.to,
+                amount: item.amount,
+            }
+            .publish(&env);
+        }
+
+        BatchTransferExecuted {
+            owner,
+            count,
+            total_amount: total,
+        }
+        .publish(&env);
+
+        Ok(total)
+    }
+
+    /// Read-only dry-run simulator for `batch_send` that checks pause, freeze, batch bounds,
+    /// single-tx cap, and rolling 24h daily cap without mutating state or transferring tokens.
+    pub fn simulate_batch_send(
+        env: Env,
+        owner: Address,
+        recipients: Vec<BatchRecipient>,
+    ) -> BatchDryRunResult {
+        let fail = |code: Error, total_amount: i128| BatchDryRunResult {
+            allowed: false,
+            total_amount,
+            remaining_daily_after: 0,
+            error_code: code as u32,
+        };
+
+        if Self::is_paused(env.clone()) {
+            return fail(Error::ContractPaused, 0);
+        }
+
+        let count = recipients.len();
+        if count == 0 || count > MAX_BATCH_RECIPIENTS {
+            return fail(Error::InvalidBatchSize, 0);
+        }
+
+        if Self::is_frozen(env.clone(), owner.clone()) {
+            return fail(Error::AccountFrozen, 0);
+        }
+
+        let policy = Self::get_policy(env.clone(), owner.clone());
+
+        let mut total: i128 = 0;
+        for item in recipients.iter() {
+            if item.amount <= 0 {
+                return fail(Error::InvalidAmount, total);
+            }
+            if policy.max_single > 0 && item.amount > policy.max_single {
+                return fail(Error::ExceedsSingleLimit, total);
+            }
+            match total.checked_add(item.amount) {
+                Some(v) => total = v,
+                None => return fail(Error::Overflow, total),
+            }
+        }
+
+        if policy.max_single > 0 && total > policy.max_single {
+            return fail(Error::ExceedsSingleLimit, total);
+        }
+
+        let now = env.ledger().timestamp();
+        let mut window = Self::get_daily_spend(env.clone(), owner);
+        if window.window_start == 0 || now.saturating_sub(window.window_start) >= DAILY_WINDOW_SECS
+        {
+            window.spent = 0;
+        }
+
+        let next_spent = match window.spent.checked_add(total) {
+            Some(v) => v,
+            None => return fail(Error::Overflow, total),
+        };
+
+        if policy.daily_limit > 0 && next_spent > policy.daily_limit {
+            return fail(Error::ExceedsDailyLimit, total);
+        }
+
+        let remaining_daily_after = if policy.daily_limit > 0 {
+            policy.daily_limit - next_spent
+        } else {
+            0
+        };
+
+        BatchDryRunResult {
+            allowed: true,
+            total_amount: total,
+            remaining_daily_after,
+            error_code: 0,
+        }
     }
 
     pub fn get_admin(env: Env) -> Result<Address, Error> {
