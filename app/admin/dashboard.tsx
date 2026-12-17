@@ -1,5 +1,6 @@
 import type { DashboardData, DayPoint, FunnelStage } from "@/lib/analytics/queries";
 import { isMainnet } from "@/lib/wallet/network";
+import { HeldSendsTable } from "./held-sends-table";
 
 /**
  * The dashboard, rendered server-side as plain HTML and SVG.
@@ -29,7 +30,7 @@ export function Dashboard({
   data: DashboardData;
   email: string;
 }) {
-  const { headline, funnel, daily, channels, security } = data;
+  const { headline, funnel, daily, channels, security, heldSends } = data;
 
   return (
     <div className="min-h-screen bg-surface-50 px-5 py-10 sm:px-8">
@@ -88,6 +89,13 @@ export function Dashboard({
 
         <Card title="Activity" subtitle="Last 30 days, by day">
           <DailyChart daily={daily} />
+        </Card>
+
+        <Card
+          title="24h Held Sends"
+          subtitle="Read-only escrow queue (addresses truncated, PII masked)"
+        >
+          <HeldSendsTable initial={heldSends} generatedAt={data.generatedAt} />
         </Card>
 
         <div className="grid gap-6 lg:grid-cols-2">

@@ -13,6 +13,201 @@ Open the Supabase SQL editor (or use `psql` against the connection string in
 > app reaches Supabase over `NEXT_PUBLIC_SUPABASE_URL` +
 > `SUPABASE_SERVICE_ROLE_KEY` and never opens a direct Postgres connection.
 
+## Schema ER Diagram
+
+Core user, channel, transfer, escrow, beneficiary, and passkey tables:
+
+```mermaid
+erDiagram
+    tella_users ||--o{ tella_user_channel : "has channels (user_id)"
+    tella_users ||--o{ tella_transactions : "owns ledger rows (user_id)"
+    tella_users ||--o{ tella_pending_send : "initiates confirms (user_id)"
+    tella_users ||--o{ tella_held_send : "embargoes sends (user_id)"
+    tella_users ||--o{ tella_beneficiaries : "saves contacts (user_id)"
+    tella_users o|--o{ tella_beneficiaries : "referenced as recipient (recipient_user_id)"
+    tella_users ||--o{ tella_webauthn_credentials : "enrolls passkeys (user_id)"
+
+    tella_users {
+        uuid id PK
+        text whatsapp_number UK
+        text whatsapp_channel
+        text profile_name
+        text onboarding_step
+        text wallet_address
+        text wallet_status
+        text stellar_secret_ciphertext
+        text pin_hash
+        text pin_salt
+        timestamptz pin_set_at
+        timestamptz frozen_at
+        text frozen_reason
+        text frozen_source
+        text panic_code_hash
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    tella_user_channel {
+        uuid id PK
+        uuid user_id FK
+        text provider UK
+        text external_id UK
+        text display_name
+        boolean is_primary
+        timestamptz verified_at
+        timestamptz last_inbound_at
+        timestamptz created_at
+    }
+
+    tella_transactions {
+        uuid id PK
+        uuid user_id FK
+        text direction
+        text amount_usdc
+        text amount_ngn
+        text token
+        text counterparty_label
+        text counterparty_address
+        text tx_hash
+        text circle_transaction_id
+        text stellar_operation_id
+        text stellar_tx_xdr
+        text status
+        timestamptz created_at
+    }
+
+    tella_pending_send {
+        uuid id PK
+        uuid user_id FK
+        jsonb payload
+        timestamptz expires_at
+        timestamptz claimed_at
+        text outcome
+        timestamptz created_at
+    }
+
+    tella_held_send {
+        uuid id PK
+        uuid user_id FK
+        jsonb payload
+        timestamptz authorized_at
+        timestamptz release_at
+        text state
+        timestamptz cancelled_at
+        text cancelled_by
+        text circle_transaction_id
+        bigint onchain_hold_id
+        timestamptz created_at
+    }
+
+    tella_beneficiaries {
+        uuid id PK
+        uuid user_id FK
+        text label
+        uuid recipient_user_id FK
+        text recipient_address
+        text recipient_whatsapp_number
+        timestamptz created_at
+    }
+
+    tella_webauthn_credentials {
+        uuid id PK
+        uuid user_id FK
+        text credential_id UK
+        text public_key
+        bigint counter
+        text[] transports
+        text device_label
+        timestamptz created_at
+        timestamptz last_used_at
+    }
+```
+
+> Supporting tables also referencing `tella_users(id)` (`ON DELETE CASCADE`) include `tella_pending_action` (1:0..1 active multi-turn conversation), `tella_webauthn_challenges`, `tella_auth_attempts`, `tella_security_token`, `tella_user_limits` (1:0..1), and `tella_google_identity` (1:0..1). Standalone operational/idempotency tables are `tella_processed_notification`, `tella_processed_message`, `tella_stellar_stream_cursor`, and `tella_processed_stellar_operation`.
+
+## RLS Policy Matrix & `service_role` Grants
+
+### Access Model & Grant Requirements
+
+- **Deny-by-default for client roles:** Every `tella_*` table has `ENABLE ROW LEVEL SECURITY` with **zero permissive policies**. Both `anon` and `authenticated` roles are denied all `SELECT`, `INSERT`, `UPDATE`, and `DELETE` operations, preventing exposure of phone numbers, wallet addresses, PIN hashes, or transaction history if an anon key leaks.
+- **No `FORCE ROW LEVEL SECURITY`:** Deliberately omitted so `service_role` (which carries `BYPASSRLS` in Supabase) continues to operate without risking a self-lockout.
+- **Required `service_role` grants (`0000_base_schema.sql`):** Fresh Supabase databases (including `sb_secret_*` keys) must grant schema, table, sequence, and function privileges to `service_role`, plus default privileges for subsequent migrations:
+  - `GRANT USAGE ON SCHEMA public TO service_role;`
+  - `GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO service_role;`
+  - `GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO service_role;`
+  - `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO service_role;`
+  - `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON TABLES / SEQUENCES TO service_role;`
+  - `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO service_role;`
+- **Admin SQL functions (`0020_admin_analytics.sql`):** Declared `STABLE` (read-only) and `SECURITY INVOKER` (never `SECURITY DEFINER`), executing with the calling `service_role` privileges.
+
+### Table-by-Table RLS Matrix
+
+| Table | Created In | RLS Enabled In | `anon` / `authenticated` Policies | `service_role` Access |
+|---|---|---|---|---|
+| `tella_users` | `0000` | `0009` | None (deny all) | Full (bypasses RLS) |
+| `tella_pending_action` | `0000` | `0009` | None (deny all) | Full (bypasses RLS) |
+| `tella_webauthn_credentials` | `0001` | `0009` | None (deny all) | Full (bypasses RLS) |
+| `tella_webauthn_challenges` | `0001` | `0009` | None (deny all) | Full (bypasses RLS) |
+| `tella_beneficiaries` | `0003` | `0009` | None (deny all) | Full (bypasses RLS) |
+| `tella_transactions` | `0004` | `0009` | None (deny all) | Full (bypasses RLS) |
+| `tella_pending_send` | `0005` | `0009` | None (deny all) | Full (bypasses RLS) |
+| `tella_auth_attempts` | `0007` | `0009` | None (deny all) | Full (bypasses RLS) |
+| `tella_security_token` | `0010` | `0010` | None (deny all) | Full (bypasses RLS) |
+| `tella_processed_notification` | `0011` | `0011` | None (deny all) | Full (bypasses RLS) |
+| `tella_processed_message` | `0013` | `0013` | None (deny all) | Full (bypasses RLS) |
+| `tella_user_limits` | `0014` | `0014` | None (deny all) | Full (bypasses RLS) |
+| `tella_held_send` | `0015` | `0015` | None (deny all) | Full (bypasses RLS) |
+| `tella_user_channel` | `0016` | `0016` | None (deny all) | Full (bypasses RLS) |
+| `tella_google_identity` | `0018` | `0018` | None (deny all) | Full (bypasses RLS) |
+| `tella_stellar_stream_cursor` | `0025` | `0025` | None (deny all) | Full (bypasses RLS) |
+| `tella_processed_stellar_operation` | `0026` | `0026` | None (deny all) | Full (bypasses RLS) |
+
+Verify on any environment that every `tella_*` table has `rowsecurity = true`:
+
+```sql
+select tablename, rowsecurity
+  from pg_tables
+ where schemaname = 'public' and tablename like 'tella_%'
+ order by tablename;
+```
+
+## Migration Index (`0000`–`0029`)
+
+All 30 migrations in execution order:
+
+| # | File | Summary | Apply Order |
+|---|---|---|---|
+| 0000 | `0000_base_schema.sql` | Bootstrap `pgcrypto`, `tella_users`, `tella_pending_action`, and `service_role` grants/default privileges | Bootstrap first |
+| 0001 | `0001_biometric_confirm.sql` | Add `pin_hash`/`pin_salt` on `tella_users`; create `tella_webauthn_credentials` and `tella_webauthn_challenges` | Before code |
+| 0002 | `0002_whatsapp_channel.sql` | Add `whatsapp_channel` (`twilio` \| `meta`) to `tella_users` | Before code |
+| 0003 | `0003_beneficiaries.sql` | Create `tella_beneficiaries` with case-insensitive per-user label index; widen `tella_pending_action.kind` | Before code |
+| 0004 | `0004_transactions.sql` | Create `tella_transactions` ledger table and `(user_id, created_at desc)` index | Before code |
+| 0005 | `0005_pending_sends.sql` | Create `tella_pending_send` so multiple concurrent confirm links do not overwrite each other | Before code |
+| 0006 | `0006_flow_pending_actions.sql` | Widen `tella_pending_action.kind` to `('send', 'flow')` for sendam-ai continuation tokens | Before code |
+| 0007 | `0007_auth_attempts.sql` | Create `tella_auth_attempts` and atomic `tella_record_auth_attempt` / `tella_reset_auth_attempts` functions | Before code |
+| 0008 | `0008_pending_send_claim.sql` | Add `claimed_at` and `outcome` (`sent` \| `failed` \| `unknown`) to `tella_pending_send` | Before code |
+| 0009 | `0009_enable_rls.sql` | Enable row-level security (no policies) on all pre-existing `tella_*` tables (`0000`–`0007`) | Anytime |
+| 0010 | `0010_security_tokens.sql` | Create `tella_security_token` (RLS enabled) for single-use PIN reset tokens | Before code |
+| 0011 | `0011_webhook_idempotency.sql` | Create `tella_processed_notification` (RLS enabled) and unique `(user_id, direction, circle_transaction_id)` index | Before code |
+| 0012 | `0012_account_freeze.sql` | Add `frozen_at`, `frozen_reason`, `frozen_source`, and `panic_code_hash` to `tella_users` | Before code |
+| 0013 | `0013_inbound_message_idempotency.sql` | Create `tella_processed_message` (RLS enabled) for inbound message deduplication | Before code |
+| 0014 | `0014_user_limits.sql` | Create `tella_user_limits` (RLS enabled) for sparse per-user spend cap overrides | Before code |
+| 0015 | `0015_held_sends.sql` | Create `tella_held_send` (RLS enabled) for 24-hour embargoed large sends and release-job indexes | Before code |
+| 0016 | `0016_user_channels.sql` | Create `tella_user_channel` (RLS enabled) and backfill WhatsApp channels for multi-channel identity | Before code |
+| 0017 | `0017_security_token_kinds.sql` | Widen `tella_security_token.kind` to `('pin_reset', 'link_telegram')` and add `payload jsonb` | Together with code |
+| 0018 | `0018_google_identity.sql` | Create `tella_google_identity` (RLS enabled) and add `link_google`/`unfreeze` security token kinds | Before code |
+| 0019 | `0019_pin_set_at.sql` | Add `pin_set_at` to `tella_users` (backfilled from `created_at`) to enforce pre-freeze factor checks | Before code |
+| 0020 | `0020_admin_analytics.sql` | Create 6 read-only `STABLE` SQL analytics functions backing `/admin` | Before code |
+| 0021 | `0021_confirm_pending_action.sql` | Add `confirm` kind to `tella_pending_action` for two-step freeze confirmation | Before code |
+| 0022 | `0022_spend_reservation.sql` | Create atomic `tella_reserve_daily_spend` function with `pg_advisory_xact_lock` for 24h cap concurrency | Before code |
+| 0023 | `0023_beneficiary_pending_action.sql` | Add `save_beneficiary` kind to `tella_pending_action` for local beneficiary-save confirmation | Before code |
+| 0024 | `0024_stellar_wallet_columns.sql` | Add `stellar_secret_ciphertext` to `tella_users` for envelope-encrypted Stellar secret keys | Before code |
+| 0025 | `0025_stellar_stream_cursor.sql` | Create `tella_stellar_stream_cursor` (RLS enabled) to persist Horizon payments stream paging token | Before code |
+| 0026 | `0026_processed_stellar_operation.sql` | Create `tella_processed_stellar_operation` (RLS enabled) for once-only inbound Stellar payment processing | Before code |
+| 0027 | `0027_pending_send_stellar_xdr.sql` | Add `stellar_tx_xdr` to `tella_transactions` for safe retry of identical signed payment envelopes | Before code |
+| 0028 | `0028_stellar_operation_id_column.sql` | Add `stellar_operation_id` and unique `(user_id, direction, stellar_operation_id)` index on `tella_transactions` | Before code |
+| 0029 | `0029_onchain_policy_hold_id.sql` | Add nullable `onchain_hold_id bigint` and partial index on `tella_held_send` for `TellaPolicyContract` reconciliation | Before code |
+
 ## Files
 
 ### `0001_biometric_confirm.sql`

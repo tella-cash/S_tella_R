@@ -1,7 +1,34 @@
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
+import {
+  aggregateHeldSendCounts,
+  formatHoldCountdown,
+  maskWalletAddress,
+  parseHeldSendFilter,
+  statesForHeldSendFilter,
+  toAdminHeldSendRow,
+  type AdminHeldSendRow,
+  type HeldSendCounts,
+  type HeldSendFilter,
+  type HeldSendsSummary,
+  type RawHeldSendRow,
+} from "./held-sends";
+
+export {
+  aggregateHeldSendCounts,
+  formatHoldCountdown,
+  maskWalletAddress,
+  parseHeldSendFilter,
+  statesForHeldSendFilter,
+  toAdminHeldSendRow,
+  type AdminHeldSendRow,
+  type HeldSendCounts,
+  type HeldSendFilter,
+  type HeldSendsSummary,
+  type RawHeldSendRow,
+};
 
 /**
- * Read-only aggregates for the admin dashboard.
+ * Read-only aggregates and masked operational views for the admin dashboard.
  *
  * EVERY FUNCTION HERE IS A SELECT, AND THAT IS A DESIGN CONSTRAINT RATHER
  * THAN A COINCIDENCE. The service-role key can write anything, so nothing at
@@ -10,9 +37,9 @@ import { getSupabaseAdmin } from "@/lib/supabase/admin";
  * command allowlist — adding a write here means writing one, deliberately,
  * where a reviewer will see it.
  *
- * Aggregates only, no rows. An investor view wants counts and volumes, and a
- * browsable list of phone numbers is both unnecessary and a much worse thing
- * to leak if the admin cookie ever escapes.
+ * No PII ever leaves this module: user phone numbers, profile names, and
+ * beneficiary labels are never selected or returned. Held-send operational
+ * rows expose truncated wallet addresses and on-chain hold IDs only.
  *
  * Everything is denominated in USDC on whichever network STELLAR_NETWORK
  * names. On TESTNET the numbers are real user behaviour and unreal money, and
@@ -68,13 +95,70 @@ export interface DashboardData {
   daily: DayPoint[];
   channels: ChannelSlice[];
   security: SecurityPosture;
+  heldSends: HeldSendsSummary;
   generatedAt: string;
 }
+
+export interface LoadDashboardOptions {
+  holdFilter?: HeldSendFilter;
+}
+
+const RECENT_HOLDS_LIMIT = 20;
 
 /** `numeric` and `bigint` arrive as strings over the wire. */
 function num(v: unknown): number {
   const n = typeof v === "number" ? v : Number.parseFloat(String(v ?? 0));
   return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Read-only query for aggregated 24h held-send counts and the most recent 20
+ * holds (optionally filtered by status bucket). Never selects user PII.
+ */
+export async function loadHeldSends(
+  filter: HeldSendFilter = "all",
+): Promise<HeldSendsSummary> {
+  const supabase = getSupabaseAdmin();
+  const states = statesForHeldSendFilter(filter);
+
+  let recentQuery = supabase
+    .from("tella_held_send")
+    .select(
+      "id, payload, authorized_at, release_at, state, cancelled_at, cancelled_by, onchain_hold_id, created_at, sender:tella_users(wallet_address)",
+    )
+    .order("created_at", { ascending: false })
+    .limit(RECENT_HOLDS_LIMIT);
+
+  if (states) {
+    recentQuery = recentQuery.in("state", states);
+  }
+
+  const [stateRes, activeVolumeRes, recentRes] = await Promise.all([
+    supabase.from("tella_held_send").select("state"),
+    supabase
+      .from("tella_held_send")
+      .select("state, payload")
+      .in("state", ["holding", "executing"]),
+    recentQuery,
+  ]);
+
+  if (stateRes.error) {
+    throw new Error(`analytics held_sends counts failed: ${stateRes.error.message}`);
+  }
+  if (activeVolumeRes.error) {
+    throw new Error(`analytics held_sends volume failed: ${activeVolumeRes.error.message}`);
+  }
+  if (recentRes.error) {
+    throw new Error(`analytics held_sends recent failed: ${recentRes.error.message}`);
+  }
+
+  const counts = aggregateHeldSendCounts(
+    (stateRes.data as { state?: unknown }[]) ?? [],
+    (activeVolumeRes.data as { state?: unknown; payload?: { amount?: unknown } | null }[]) ?? [],
+  );
+  const recent = ((recentRes.data as RawHeldSendRow[]) ?? []).map(toAdminHeldSendRow);
+
+  return { counts, recent, filter };
 }
 
 /**
@@ -84,10 +168,13 @@ function num(v: unknown): number {
  * than the round trips — and a failure names the section that broke instead
  * of collapsing the whole page.
  */
-export async function loadDashboard(): Promise<DashboardData> {
+export async function loadDashboard(
+  options: LoadDashboardOptions = {},
+): Promise<DashboardData> {
   const supabase = getSupabaseAdmin();
+  const holdFilter = options.holdFilter ?? "all";
 
-  const [users, transactions, senders, channels, security, daily] =
+  const [users, transactions, senders, channels, security, daily, heldSends] =
     await Promise.all([
       supabase.rpc("tella_admin_user_counts"),
       supabase.rpc("tella_admin_transaction_totals"),
@@ -95,6 +182,7 @@ export async function loadDashboard(): Promise<DashboardData> {
       supabase.rpc("tella_admin_channel_mix"),
       supabase.rpc("tella_admin_security_posture"),
       supabase.rpc("tella_admin_daily_activity"),
+      loadHeldSends(holdFilter),
     ]);
 
   for (const [name, res] of Object.entries({
@@ -157,6 +245,7 @@ export async function loadDashboard(): Promise<DashboardData> {
       noFactor: num(sec.no_factor),
       frozen: num(sec.frozen),
     },
+    heldSends,
     generatedAt: new Date().toISOString(),
   };
 }
