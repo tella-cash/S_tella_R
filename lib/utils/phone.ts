@@ -7,6 +7,9 @@ export function normalizePhone(input: string): string | null {
 
   if (/^00\d{8,15}$/.test(cleaned)) return `+${cleaned.slice(2)}`;
 
+  // Nigerian 11-digit local mobile format (e.g. 08012345678 -> +2348012345678)
+  if (/^0[789][01]\d{8}$/.test(cleaned)) return `+234${cleaned.slice(1)}`;
+
   return null;
 }
 
