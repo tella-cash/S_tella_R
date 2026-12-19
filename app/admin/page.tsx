@@ -1,6 +1,7 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { ADMIN_COOKIE_NAME, readAdminCookie } from "@/lib/admin/session";
+import { loadContractStatus } from "@/lib/admin/contract-status";
 import { loadDashboard } from "@/lib/analytics/queries";
 import { Dashboard } from "./dashboard";
 
@@ -34,6 +35,6 @@ export default async function AdminPage() {
     redirect(raw ? "/admin/login?r=rejected" : "/admin/login?r=nocookie");
   }
 
-  const data = await loadDashboard();
-  return <Dashboard data={data} email={identity.email} />;
+  const [data, network] = await Promise.all([loadDashboard(), loadContractStatus()]);
+  return <Dashboard data={data} network={network} email={identity.email} />;
 }

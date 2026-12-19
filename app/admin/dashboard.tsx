@@ -1,4 +1,9 @@
 import type { DashboardData, DayPoint, FunnelStage } from "@/lib/analytics/queries";
+import {
+  approxTtlDays,
+  type ContractCard,
+  type NetworkStatus,
+} from "@/lib/admin/contract-status";
 import { isMainnet } from "@/lib/wallet/network";
 
 /**
@@ -24,9 +29,11 @@ const SERIES = {
 
 export function Dashboard({
   data,
+  network,
   email,
 }: {
   data: DashboardData;
+  network: NetworkStatus;
   email: string;
 }) {
   const { headline, funnel, daily, channels, security } = data;
@@ -51,7 +58,10 @@ export function Dashboard({
             <div className="text-[11px] font-medium uppercase tracking-[0.2em] text-ink-400">
               Internal dashboard
             </div>
-            <h1 className="mt-2 font-display text-3xl text-ink-900">tella</h1>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <h1 className="font-display text-3xl text-ink-900">tella</h1>
+              <NetworkBadge network={network} />
+            </div>
           </div>
           <div className="text-right text-xs text-ink-400">
             <div>{email}</div>
@@ -84,6 +94,12 @@ export function Dashboard({
           <Stat label="Wallets active" value={headline.withWallet} sub={pct(headline.withWallet, headline.users)} />
           <Stat label="Have sent" value={headline.sendersAllTime} sub={`${headline.repeatSenders} more than once`} />
           <Stat label="Sends" value={headline.txCount} sub={`${fmt(headline.volumeUsdc)} USDC`} />
+        </section>
+
+        <section className="grid gap-3 lg:grid-cols-2">
+          {network.contracts.map((c) => (
+            <ContractPanel key={c.name} contract={c} />
+          ))}
         </section>
 
         <Card title="Activity" subtitle="Last 30 days, by day">
@@ -126,6 +142,119 @@ export function Dashboard({
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * Which network this deployment talks to, stated as a badge next to the
+ * name. Mainnet is filled and testnet outlined, and the words differ too,
+ * so the two are never told apart by colour alone.
+ */
+function NetworkBadge({ network }: { network: NetworkStatus }) {
+  const mainnet = network.network === "PUBLIC";
+  return (
+    <span className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.12em]">
+      <span
+        className={
+          mainnet
+            ? "rounded-full bg-ink-900 px-2.5 py-1 text-surface-0"
+            : "rounded-full border border-ink-300 px-2.5 py-1 text-ink-700"
+        }
+      >
+        {network.label}
+      </span>
+      {network.protocol !== null && (
+        <span className="rounded-full border border-ink-200 px-2.5 py-1 text-ink-500">
+          Protocol {network.protocol}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/**
+ * One deployed contract: ID, explorer link, the SEP-55 build hash from the
+ * manifest, and what the ledger says right now (instance TTL and the WASM it
+ * actually runs). A hash mismatch is called out rather than hidden: it means
+ * the manifest no longer describes what is deployed.
+ */
+function ContractPanel({ contract: c }: { contract: ContractCard }) {
+  const hashMismatch =
+    c.live?.onChainWasmHash && c.wasmHash && c.live.onChainWasmHash !== c.wasmHash;
+
+  return (
+    <section className="rounded-2xl border border-ink-200/70 bg-surface-0 px-5 py-4">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="font-mono text-sm text-ink-900">{c.name}</h2>
+        <span
+          className={
+            c.status === "deployed"
+              ? "text-[11px] font-medium uppercase tracking-[0.12em] text-ink-700"
+              : "text-[11px] font-medium uppercase tracking-[0.12em] text-ink-400"
+          }
+        >
+          {c.status === "deployed" ? "Deployed" : "pending_deploy"}
+        </span>
+      </div>
+      <p className="mt-1 text-xs text-ink-400">{c.role}</p>
+
+      {c.contractId ? (
+        <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-xs">
+          <dt className="text-ink-400">Contract</dt>
+          <dd className="min-w-0">
+            {c.explorerUrl ? (
+              <a
+                href={c.explorerUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="break-all font-mono text-ink-900 underline decoration-ink-300 underline-offset-2 hover:decoration-ink-900"
+              >
+                {c.contractId}
+              </a>
+            ) : (
+              <span className="break-all font-mono text-ink-900">{c.contractId}</span>
+            )}
+          </dd>
+
+          <dt className="text-ink-400">SEP-55 hash</dt>
+          <dd className="break-all font-mono text-ink-700">
+            {c.wasmHash ?? <span className="text-ink-400">not in manifest</span>}
+          </dd>
+
+          <dt className="text-ink-400">Ledger TTL</dt>
+          <dd className="text-ink-700">
+            {c.live ? (
+              <>
+                <span className="tabular-nums">{fmt(c.live.ttlLedgers)}</span> ledgers
+                <span className="text-ink-400">
+                  {" "}
+                  (≈ {fmt(approxTtlDays(c.live.ttlLedgers))} days, live until #
+                  {fmt(c.live.liveUntilLedger)})
+                </span>
+              </>
+            ) : (
+              <span className="text-ink-400">unavailable — {c.liveError ?? "not checked"}</span>
+            )}
+          </dd>
+
+          {hashMismatch && (
+            <>
+              <dt className="text-ink-400">On-chain hash</dt>
+              <dd className="break-all font-mono text-ink-900">
+                {c.live?.onChainWasmHash}
+                <span className="ml-1 font-sans text-ink-500">
+                  — differs from the manifest
+                </span>
+              </dd>
+            </>
+          )}
+        </dl>
+      ) : (
+        <p className="mt-3 text-sm text-ink-500">
+          No contract ID configured for this network yet.
+        </p>
+      )}
+    </section>
   );
 }
 
