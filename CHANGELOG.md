@@ -25,6 +25,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   and safe-retry transaction bookkeeping.
 - `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `LICENSE` — OSS
   hygiene docs.
+- `/admin` shows the active Stellar network as a `Testnet MVP` / `Mainnet`
+  badge and a `tella-policy` card with the contract ID linked to
+  StellarExpert, or `pending_deploy` when no contract ID is configured
+  (`lib/admin/contract-status.ts`). `/api/admin/stats` returns the same as
+  `network`.
+- `/admin` contract cards now cover both Protocol 30 contracts,
+  `tella-policy` and `tella-deposit-router`: a protocol badge from the
+  deployment manifest, the SEP-55 WASM hash, and the live contract-instance
+  TTL (plus the WASM hash it actually executes) read over Stellar RPC with a
+  4s timeout. A failed RPC read degrades that card to "TTL unavailable" with
+  a fixed reason and never fails the page.
+- `/admin` growth charts with a 7d / 30d toggle (`?range=7d|30d`): daily send
+  volume, new sponsored wallets and newly verified channels split Telegram /
+  WhatsApp, bucketed in Postgres by `migrations/0030_admin_daily_series.sql`
+  and drawn as plain SVG. `/api/admin/stats` accepts the same `range`.
 
 ### Changed
 

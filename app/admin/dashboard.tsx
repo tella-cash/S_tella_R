@@ -1,4 +1,16 @@
+import Link from "next/link";
 import type { DashboardData, DayPoint, FunnelStage } from "@/lib/analytics/queries";
+import {
+  approxTtlDays,
+  type ContractCard,
+  type NetworkStatus,
+} from "@/lib/admin/contract-status";
+import {
+  niceAxisMax,
+  seriesTotals,
+  SERIES_RANGES,
+  type SeriesPoint,
+} from "@/lib/analytics/series";
 import { isMainnet } from "@/lib/wallet/network";
 
 /**
@@ -24,12 +36,14 @@ const SERIES = {
 
 export function Dashboard({
   data,
+  network,
   email,
 }: {
   data: DashboardData;
+  network: NetworkStatus;
   email: string;
 }) {
-  const { headline, funnel, daily, channels, security } = data;
+  const { headline, funnel, daily, channels, security, series, seriesRange } = data;
 
   return (
     <div className="min-h-screen bg-surface-50 px-5 py-10 sm:px-8">
@@ -51,7 +65,10 @@ export function Dashboard({
             <div className="text-[11px] font-medium uppercase tracking-[0.2em] text-ink-400">
               Internal dashboard
             </div>
-            <h1 className="mt-2 font-display text-3xl text-ink-900">tella</h1>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <h1 className="font-display text-3xl text-ink-900">tella</h1>
+              <NetworkBadge network={network} />
+            </div>
           </div>
           <div className="text-right text-xs text-ink-400">
             <div>{email}</div>
@@ -86,9 +103,17 @@ export function Dashboard({
           <Stat label="Sends" value={headline.txCount} sub={`${fmt(headline.volumeUsdc)} USDC`} />
         </section>
 
+        <section className="grid gap-3 lg:grid-cols-2">
+          {network.contracts.map((c) => (
+            <ContractPanel key={c.name} contract={c} />
+          ))}
+        </section>
+
         <Card title="Activity" subtitle="Last 30 days, by day">
           <DailyChart daily={daily} />
         </Card>
+
+        <GrowthCard series={series} range={seriesRange} />
 
         <div className="grid gap-6 lg:grid-cols-2">
           <Card title="Activation" subtitle="Each step as a share of the one above">
@@ -126,6 +151,303 @@ export function Dashboard({
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * Which network this deployment talks to, stated as a badge next to the
+ * name. Mainnet is filled and testnet outlined, and the words differ too,
+ * so the two are never told apart by colour alone.
+ */
+function NetworkBadge({ network }: { network: NetworkStatus }) {
+  const mainnet = network.network === "PUBLIC";
+  return (
+    <span className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.12em]">
+      <span
+        className={
+          mainnet
+            ? "rounded-full bg-ink-900 px-2.5 py-1 text-surface-0"
+            : "rounded-full border border-ink-300 px-2.5 py-1 text-ink-700"
+        }
+      >
+        {network.label}
+      </span>
+      {network.protocol !== null && (
+        <span className="rounded-full border border-ink-200 px-2.5 py-1 text-ink-500">
+          Protocol {network.protocol}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/**
+ * One deployed contract: ID, explorer link, the SEP-55 build hash from the
+ * manifest, and what the ledger says right now (instance TTL and the WASM it
+ * actually runs). A hash mismatch is called out rather than hidden: it means
+ * the manifest no longer describes what is deployed.
+ */
+function ContractPanel({ contract: c }: { contract: ContractCard }) {
+  const hashMismatch =
+    c.live?.onChainWasmHash && c.wasmHash && c.live.onChainWasmHash !== c.wasmHash;
+
+  return (
+    <section className="rounded-2xl border border-ink-200/70 bg-surface-0 px-5 py-4">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="font-mono text-sm text-ink-900">{c.name}</h2>
+        <span
+          className={
+            c.status === "deployed"
+              ? "text-[11px] font-medium uppercase tracking-[0.12em] text-ink-700"
+              : "text-[11px] font-medium uppercase tracking-[0.12em] text-ink-400"
+          }
+        >
+          {c.status === "deployed" ? "Deployed" : "pending_deploy"}
+        </span>
+      </div>
+      <p className="mt-1 text-xs text-ink-400">{c.role}</p>
+
+      {c.contractId ? (
+        <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-xs">
+          <dt className="text-ink-400">Contract</dt>
+          <dd className="min-w-0">
+            {c.explorerUrl ? (
+              <a
+                href={c.explorerUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="break-all font-mono text-ink-900 underline decoration-ink-300 underline-offset-2 hover:decoration-ink-900"
+              >
+                {c.contractId}
+              </a>
+            ) : (
+              <span className="break-all font-mono text-ink-900">{c.contractId}</span>
+            )}
+          </dd>
+
+          <dt className="text-ink-400">SEP-55 hash</dt>
+          <dd className="break-all font-mono text-ink-700">
+            {c.wasmHash ?? <span className="text-ink-400">not in manifest</span>}
+          </dd>
+
+          <dt className="text-ink-400">Ledger TTL</dt>
+          <dd className="text-ink-700">
+            {c.live ? (
+              <>
+                <span className="tabular-nums">{fmt(c.live.ttlLedgers)}</span> ledgers
+                <span className="text-ink-400">
+                  {" "}
+                  (≈ {fmt(approxTtlDays(c.live.ttlLedgers))} days, live until #
+                  {fmt(c.live.liveUntilLedger)})
+                </span>
+              </>
+            ) : (
+              <span className="text-ink-400">unavailable — {c.liveError ?? "not checked"}</span>
+            )}
+          </dd>
+
+          {hashMismatch && (
+            <>
+              <dt className="text-ink-400">On-chain hash</dt>
+              <dd className="break-all font-mono text-ink-900">
+                {c.live?.onChainWasmHash}
+                <span className="ml-1 font-sans text-ink-500">
+                  — differs from the manifest
+                </span>
+              </dd>
+            </>
+          )}
+        </dl>
+      ) : (
+        <p className="mt-3 text-sm text-ink-500">
+          No contract ID configured for this network yet.
+        </p>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Growth over a 7- or 30-day window: send volume, new sponsored wallets and
+ * newly verified channels split Telegram / WhatsApp.
+ *
+ * The toggle is two links (?range=7d / ?range=30d) so the page stays
+ * server-rendered with no client JavaScript, matching the rest of /admin.
+ */
+function GrowthCard({ series, range }: { series: SeriesPoint[]; range: number }) {
+  const totals = seriesTotals(series);
+  const empty =
+    totals.sentCount === 0 &&
+    totals.newWallets === 0 &&
+    totals.telegramNew === 0 &&
+    totals.whatsappNew === 0;
+
+  return (
+    <section className="rounded-2xl border border-ink-200/70 bg-surface-0 px-5 py-5">
+      <div className="flex flex-wrap items-baseline justify-between gap-3">
+        <h2 className="font-display text-lg text-ink-900">Growth</h2>
+        <nav aria-label="Growth window" className="flex gap-1 text-xs">
+          {SERIES_RANGES.map((r) => (
+            <Link
+              key={r}
+              href={`/admin?range=${r}d`}
+              aria-current={r === range ? "page" : undefined}
+              className={
+                r === range
+                  ? "rounded-full bg-ink-900 px-3 py-1 text-surface-0"
+                  : "rounded-full border border-ink-200 px-3 py-1 text-ink-500 hover:text-ink-900"
+              }
+            >
+              {r}d
+            </Link>
+          ))}
+        </nav>
+      </div>
+
+      {empty && (
+        <p className="mt-3 text-sm text-ink-500">
+          No sends, new wallets or new channels in the last {range} days.
+        </p>
+      )}
+
+      <div className="mt-4 grid gap-6 lg:grid-cols-3">
+        <div>
+          <SeriesTitle
+            title="Send volume"
+            total={`${fmt(totals.sentUsdc)} USDC · ${fmt(totals.sentCount)} sends`}
+          />
+          <SeriesChart
+            series={series}
+            bars={[{ key: "sentUsdc", color: "var(--s-received)", label: "USDC sent" }]}
+            unit="USDC"
+          />
+        </div>
+        <div>
+          <SeriesTitle title="New sponsored wallets" total={`${fmt(totals.newWallets)} by sign-up day`} />
+          <SeriesChart
+            series={series}
+            bars={[{ key: "newWallets", color: "var(--s-received)", label: "wallets" }]}
+          />
+        </div>
+        <div>
+          {/* The legend sits on the subtitle line so all three charts
+              start at the same height. */}
+          <SeriesTitle
+            title="New channels, verified per day"
+            total={
+              <span className="flex flex-wrap gap-3">
+                <Key color="var(--s-received)" label={`Telegram (${fmt(totals.telegramNew)})`} />
+                <Key color="var(--s-sent)" label={`WhatsApp (${fmt(totals.whatsappNew)})`} />
+              </span>
+            }
+          />
+          <SeriesChart
+            series={series}
+            bars={[
+              { key: "telegramNew", color: "var(--s-received)", label: "Telegram" },
+              { key: "whatsappNew", color: "var(--s-sent)", label: "WhatsApp" },
+            ]}
+          />
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function SeriesTitle({ title, total }: { title: string; total: React.ReactNode }) {
+  return (
+    <div className="mb-2">
+      <div className="text-sm text-ink-900">{title}</div>
+      <div className="text-xs text-ink-400">{total}</div>
+    </div>
+  );
+}
+
+type SeriesKey = "sentUsdc" | "newWallets" | "telegramNew" | "whatsappNew";
+
+/**
+ * Compact grouped bars over the window. The y-axis max comes from
+ * niceAxisMax, which is never 0, so an all-zero window draws a flat
+ * baseline with a "0 – 1" axis rather than NaN heights. Every day keeps its
+ * slot whether or not it had activity, and each slot carries a tooltip.
+ */
+function SeriesChart({
+  series,
+  bars,
+  unit,
+}: {
+  series: SeriesPoint[];
+  bars: { key: SeriesKey; color: string; label: string }[];
+  unit?: string;
+}) {
+  const W = 300;
+  const H = 120;
+  const PAD_T = 8; // room for the top axis label, which would otherwise clip
+  const PAD_B = 18;
+  const PAD_L = 28;
+  const max = niceAxisMax(series.flatMap((p) => bars.map((b) => p[b.key])));
+  const slot = (W - PAD_L) / Math.max(1, series.length);
+  const barW = Math.max(1.5, Math.min(10, (slot - 2) / bars.length - 1));
+  const y = (v: number) => PAD_T + (H - PAD_B - PAD_T) * (1 - v / max);
+
+  return (
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      className="h-[120px] w-full"
+      role="img"
+      aria-label={`${bars.map((b) => b.label).join(" and ")} per day over ${series.length} days`}
+    >
+      {/* Gridlines at half and full scale; only the full-scale one is
+          labelled, so count charts never show a fractional tick (0.5, 2.5). */}
+      {[0.5, 1].map((f) => (
+        <line key={f} x1={PAD_L} x2={W} y1={y(max * f)} y2={y(max * f)} className="stroke-ink-200" strokeWidth="1" />
+      ))}
+      <text x={PAD_L - 4} y={y(max) + 3} textAnchor="end" className="fill-ink-400" fontSize="9">
+        {fmt(max)}
+      </text>
+      <line x1={PAD_L} x2={W} y1={H - PAD_B} y2={H - PAD_B} className="stroke-ink-300" strokeWidth="1" />
+      <text x={PAD_L - 4} y={H - PAD_B + 3} textAnchor="end" className="fill-ink-400" fontSize="9">
+        0
+      </text>
+
+      {series.map((p, i) => {
+        const x0 = PAD_L + i * slot + (slot - bars.length * (barW + 1)) / 2;
+        return (
+          <g key={p.day}>
+            {/* One string, not mixed JSX children: React requires <title>
+                content to be a single text value. */}
+            <title>
+              {`${p.day}: ${bars.map((b) => `${fmt(p[b.key])} ${unit ?? b.label}`).join(", ")}`}
+            </title>
+            <rect x={PAD_L + i * slot} y={0} width={slot} height={H - PAD_B} fill="transparent" />
+            {bars.map((b, j) =>
+              p[b.key] > 0 ? (
+                <rect
+                  key={b.key}
+                  x={x0 + j * (barW + 1)}
+                  y={y(p[b.key])}
+                  width={barW}
+                  height={H - PAD_B - y(p[b.key])}
+                  rx="1.5"
+                  fill={b.color}
+                />
+              ) : null,
+            )}
+          </g>
+        );
+      })}
+
+      {series.length > 0 && (
+        <>
+          <text x={PAD_L} y={H - 4} className="fill-ink-400" fontSize="9">
+            {shortDay(series[0].day)}
+          </text>
+          <text x={W} y={H - 4} textAnchor="end" className="fill-ink-400" fontSize="9">
+            {shortDay(series[series.length - 1].day)}
+          </text>
+        </>
+      )}
+    </svg>
   );
 }
 
