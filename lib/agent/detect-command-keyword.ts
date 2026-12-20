@@ -32,7 +32,20 @@ import { fastPathDecode } from "@/lib/agent/fast-path";
  * or "Helper" must not read as "send" or "help".
  */
 const COMMAND_WORDS =
-  /\b(balance|bal|send|transfer|address|wallet|receive|history|transactions?|contacts?|beneficiar(?:y|ies)|faucet|testnet|fund|help|menu|pin|freeze)\b/i;
+  /\b(balance|bal|send|transfer|address|wallet|receive|history|transactions?|contacts?|beneficiar(?:y|ies)|faucet|testnet|fund|help|menu|pin|freeze|status)\b/i;
+
+const STATUS_REQUEST_PATTERN =
+  /^(?:\/?status(?:@[\w]+)?|my status|wallet status|account status)$/i;
+
+/**
+ * Matches `/status` (with optional Telegram `@botname` suffix) and concise
+ * status shorthands (`status`, `my status`, `wallet status`, `account status`).
+ */
+export function isStatusRequest(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return STATUS_REQUEST_PATTERN.test(trimmed);
+}
 
 export function hasCommandKeyword(text: string): boolean {
   const trimmed = text.trim();
@@ -42,6 +55,7 @@ export function hasCommandKeyword(text: string): boolean {
   // and the typed shorthands — anything tier 0 already resolves is by
   // definition a request rather than an answer.
   if (fastPathDecode(trimmed)) return true;
+  if (STATUS_REQUEST_PATTERN.test(trimmed)) return true;
 
   return COMMAND_WORDS.test(trimmed);
 }

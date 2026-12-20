@@ -21,6 +21,72 @@ export function pickReply(pool: readonly string[], vars: ReplyVars = {}): string
   return fill(choice, vars);
 }
 
+export interface StatusReplyParams {
+  network: "TESTNET" | "PUBLIC";
+  telegramUsername: string | null;
+  walletAddress: string | null;
+  walletStatus: "none" | "pending" | "active" | "failed";
+  usdcTrustline: "active" | "missing" | "not_activated" | "unavailable";
+  hasPin: boolean;
+  hasPasskey: boolean;
+  frozen: boolean;
+}
+
+/** Truncate a Stellar G... address for safe compact display. */
+export function truncateStellarAddress(address: string | null): string {
+  if (!address) return "Not provisioned";
+  const clean = address.trim();
+  if (clean.length <= 12) return clean;
+  return `${clean.slice(0, 6)}…${clean.slice(-6)}`;
+}
+
+/**
+ * Formats the concise `/status` account summary without ever exposing secret
+ * keys, PIN hashes, or internal database UUIDs.
+ */
+export function formatStatusReply(params: StatusReplyParams): string {
+  const networkLabel =
+    params.network === "PUBLIC" ? "Stellar Mainnet (PUBLIC)" : "Stellar Testnet";
+  const handleLabel = params.telegramUsername
+    ? `@${params.telegramUsername.replace(/^@/, "")}`
+    : "Not linked";
+  const walletStateLabel =
+    params.walletStatus === "active"
+      ? "Active"
+      : params.walletStatus === "pending"
+        ? "Activating (pending)"
+        : params.walletStatus === "failed"
+          ? "Activation failed"
+          : "Not created";
+  const trustlineLabel =
+    params.usdcTrustline === "active"
+      ? "Enabled"
+      : params.usdcTrustline === "missing"
+        ? "Missing"
+        : params.usdcTrustline === "not_activated"
+          ? "Waiting for wallet activation"
+          : "Unavailable right now";
+
+  const authMethods: string[] = [];
+  if (params.hasPasskey) authMethods.push("Passkey");
+  if (params.hasPin) authMethods.push("PIN");
+  const securityLabel =
+    authMethods.length > 0 ? authMethods.join(" + ") : "Not set up yet";
+
+  const freezeLabel = params.frozen ? "Frozen (outbound sends paused)" : "Active (unfrozen)";
+
+  return [
+    "📡 *tella Account Status*",
+    "",
+    `• *Network:* ${networkLabel}`,
+    `• *Telegram:* ${handleLabel}`,
+    `• *Wallet:* ${truncateStellarAddress(params.walletAddress)} (${walletStateLabel})`,
+    `• *USDC trustline:* ${trustlineLabel}`,
+    `• *Confirmation:* ${securityLabel}`,
+    `• *Freeze status:* ${freezeLabel}`,
+  ].join("\n");
+}
+
 export const REPLIES = {
   greeting: [
     "Hey {name}! 👋\n\nWhat can I do for you? You can check your *balance*, grab your *address*, or *send* USDC.",

@@ -9,6 +9,7 @@ import {
   completeOnboarding,
   findUserByWhatsApp,
   findUserByTelegramUsername,
+  findTelegramUsernameForUser,
 } from "@/lib/users/repository";
 import {
   getActivePending,
@@ -29,7 +30,8 @@ import {
 } from "@/lib/beneficiaries/repository";
 import { listRecentTransactions } from "@/lib/transactions/repository";
 import { getWalletBalances } from "@/lib/wallet/stellar";
-import { isMainnet } from "@/lib/wallet/network";
+import { isMainnet, stellarNetwork } from "@/lib/wallet/network";
+import { userHasCredential } from "@/lib/webauthn/repository";
 import { getUsdToNgnRate, usdToNgn } from "@/lib/fx/naira";
 import { checkSendLimits, formatLimitFailure } from "@/lib/sends/limits";
 import { isResetRequest } from "@/lib/agent/detect-reset-request";
@@ -51,7 +53,7 @@ import { decode, decodeFollowUp, SendamUnavailableError } from "@/lib/sendam-ai/
 import { fastPathDecode, stripCommandPrefix } from "@/lib/agent/fast-path";
 import { checkConfidence, sanitizeModelReply } from "@/lib/agent/confidence";
 import { nextQuestionFor } from "@/lib/sendam-ai/flows";
-import { REPLIES, pickReply } from "@/lib/agent/replies";
+import { REPLIES, formatStatusReply, pickReply } from "@/lib/agent/replies";
 import { PROVIDERS } from "@/lib/messaging/providers";
 import type { MessageProvider } from "@/lib/messaging/processed-messages";
 import {
@@ -77,7 +79,7 @@ import {
   isValidBeneficiaryLabel,
   readConfirmReply,
 } from "@/lib/agent/beneficiary-flow";
-import { hasCommandKeyword } from "@/lib/agent/detect-command-keyword";
+import { hasCommandKeyword, isStatusRequest } from "@/lib/agent/detect-command-keyword";
 import {
   ABANDONED_REPLY,
   amountPrompt,
@@ -224,6 +226,8 @@ export async function handleIncomingMessage(
 
   if (isGoogleLinkRequest(command)) return handleGoogleLinkRequest(user, origin);
 
+  if (isStatusRequest(command)) return handleStatusRequest(user);
+
   // Sits below the kill switch and above the decoder-backed flows. Below,
   // because someone mid-send whose phone has just been taken must reach
   // "freeze" without first having to finish or abandon a payment. Above,
@@ -246,6 +250,38 @@ export async function handleIncomingMessage(
   }
 
   return handleOnboardedUser({ user, text, origin });
+}
+
+async function handleStatusRequest(user: tellaUser): Promise<HandlerResult> {
+  const [telegramUsername, hasPasskey, usdcTrustline] = await Promise.all([
+    findTelegramUsernameForUser(user.id).catch(() => null),
+    userHasCredential(user.id).catch(() => false),
+    (async (): Promise<"active" | "missing" | "not_activated" | "unavailable"> => {
+      if (user.wallet_status !== "active" || !user.wallet_address) {
+        return "not_activated";
+      }
+      try {
+        const balances = await getWalletBalances(user.wallet_address);
+        return balances.some((b) => b.symbol === "USDC") ? "active" : "missing";
+      } catch {
+        return "unavailable";
+      }
+    })(),
+  ]);
+
+  return {
+    reply: formatStatusReply({
+      network: stellarNetwork(),
+      telegramUsername,
+      walletAddress: user.wallet_address,
+      walletStatus: user.wallet_status,
+      usdcTrustline,
+      hasPin: Boolean(user.pin_hash),
+      hasPasskey,
+      frozen: isFrozen(user),
+    }),
+    choices: QUICK_CHOICES,
+  };
 }
 
 async function handleNameEntry({

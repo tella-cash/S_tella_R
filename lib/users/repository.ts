@@ -395,6 +395,29 @@ export async function findUserByTelegramUsername(
 }
 
 /**
+ * Look up a user's linked Telegram `@username` (display_name), if any.
+ */
+export async function findTelegramUsernameForUser(
+  userId: string,
+): Promise<string | null> {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("tella_user_channel")
+    .select("display_name")
+    .eq("user_id", userId)
+    .eq("provider", "telegram")
+    .not("verified_at", "is", null)
+    .limit(1)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`findTelegramUsernameForUser failed: ${error.message}`);
+  }
+  const name = (data as { display_name: string | null } | null)?.display_name?.trim();
+  return name ? name.replace(/^@/, "") : null;
+}
+
+/**
  * Resolves an on-chain wallet address back to the tella user who owns it,
  * so an inbound transfer from another tella user can be labeled with their
  * name instead of a shortened address. Case-SENSITIVE: unlike EVM's
