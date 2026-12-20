@@ -5,7 +5,10 @@ import {
   decodeMuxedContractAddress,
   deriveMuxedId,
   encodeMuxedContractAddress,
+  getDepositRouterContractId,
   isValidMuxedContractAddress,
+  parseRouterNetwork,
+  resolveDepositRouter,
 } from "./muxed-deposit";
 
 const SAMPLE_CONTRACT =
@@ -65,6 +68,71 @@ const SAMPLE_CONTRACT =
   const desc = buildUserMuxedDeposit("@tella_judge", SAMPLE_CONTRACT);
   assert.equal(desc.routerContractId, SAMPLE_CONTRACT);
   assert.equal(isValidMuxedContractAddress(desc.muxedAddress), true);
+}
+
+// 6. Network-aware router resolution (Testnet vs Mainnet read-only + env overrides)
+{
+  const envKeys = [
+    "STELLAR_NETWORK",
+    "STELLAR_DEPOSIT_ROUTER_CONTRACT_ID",
+    "STELLAR_TESTNET_DEPOSIT_ROUTER_CONTRACT_ID",
+    "STELLAR_MAINNET_DEPOSIT_ROUTER_CONTRACT_ID",
+    "STELLAR_TESTNET_RPC_URL",
+    "STELLAR_MAINNET_RPC_URL",
+  ] as const;
+  const saved = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+
+  try {
+    for (const k of envKeys) delete process.env[k];
+
+    // Network label normalization
+    assert.equal(parseRouterNetwork("testnet"), "TESTNET");
+    assert.equal(parseRouterNetwork("TESTNET"), "TESTNET");
+    assert.equal(parseRouterNetwork("mainnet"), "PUBLIC");
+    assert.equal(parseRouterNetwork("PUBLIC"), "PUBLIC");
+    assert.equal(parseRouterNetwork(undefined), "TESTNET");
+    assert.throws(() => parseRouterNetwork("futurenet"), /Unsupported network/);
+
+    // Testnet resolution picks committed Testnet depositRouterContractId
+    const testnet = resolveDepositRouter("TESTNET");
+    assert.equal(testnet.network, "TESTNET");
+    assert.equal(testnet.readOnly, false);
+    assert.equal(testnet.explorerNetwork, "testnet");
+    assert.equal(testnet.hasDedicatedRouter, true);
+    assert.ok(testnet.routerContractId && StrKey.isValidContract(testnet.routerContractId));
+    assert.equal(testnet.effectiveContractId, testnet.routerContractId);
+
+    // Mainnet resolution is strictly read-only and falls back to mainnet policy contract when dedicated router is absent
+    const mainnet = resolveDepositRouter("PUBLIC");
+    assert.equal(mainnet.network, "PUBLIC");
+    assert.equal(mainnet.readOnly, true);
+    assert.equal(mainnet.explorerNetwork, "public");
+    assert.equal(mainnet.routerContractId, null);
+    assert.equal(mainnet.hasDedicatedRouter, false);
+    assert.equal(mainnet.effectiveContractId, mainnet.policyContractId);
+    assert.equal(StrKey.isValidContract(mainnet.policyContractId), true);
+
+    // Scoped Mainnet env override takes precedence when valid and ignores invalid contract IDs
+    process.env.STELLAR_MAINNET_DEPOSIT_ROUTER_CONTRACT_ID = "NOT_A_VALID_CONTRACT";
+    assert.equal(getDepositRouterContractId("PUBLIC"), null);
+
+    process.env.STELLAR_MAINNET_DEPOSIT_ROUTER_CONTRACT_ID = SAMPLE_CONTRACT;
+    const mainnetWithRouter = resolveDepositRouter("PUBLIC");
+    assert.equal(mainnetWithRouter.routerContractId, SAMPLE_CONTRACT);
+    assert.equal(mainnetWithRouter.hasDedicatedRouter, true);
+    assert.equal(mainnetWithRouter.effectiveContractId, SAMPLE_CONTRACT);
+
+    // Generic STELLAR_DEPOSIT_ROUTER_CONTRACT_ID applies only to active network, never leaking across networks
+    delete process.env.STELLAR_MAINNET_DEPOSIT_ROUTER_CONTRACT_ID;
+    process.env.STELLAR_DEPOSIT_ROUTER_CONTRACT_ID = SAMPLE_CONTRACT;
+    assert.equal(getDepositRouterContractId("TESTNET"), SAMPLE_CONTRACT);
+    assert.equal(getDepositRouterContractId("PUBLIC"), null);
+  } finally {
+    for (const k of envKeys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
 }
 
 console.log("[test] muxed-deposit CAP-0084 checks passed");

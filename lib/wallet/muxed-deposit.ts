@@ -198,30 +198,112 @@ export function isValidMuxedContractAddress(value: string): boolean {
 
 interface RouterManifestLike {
   depositRouterContractId?: string | null;
+  depositRouterWasmHash?: string | null;
   contractId: string;
+  usdcSacId: string;
+}
+
+export interface ResolvedDepositRouter {
+  network: "TESTNET" | "PUBLIC";
+  routerContractId: string | null;
+  policyContractId: string;
+  effectiveContractId: string;
+  hasDedicatedRouter: boolean;
+  rpcUrl: string;
+  explorerNetwork: "testnet" | "public";
+  readOnly: boolean;
+}
+
+const DEFAULT_TESTNET_RPC_URL = "https://soroban-testnet.stellar.org";
+const DEFAULT_MAINNET_RPC_URL = "https://mainnet.sorobanrpc.com";
+
+/**
+ * Normalizes an optional caller-supplied network label (`"testnet"`,
+ * `"TESTNET"`, `"mainnet"`, `"public"`, `"PUBLIC"`) into a canonical
+ * `StellarNetwork` (`"TESTNET" | "PUBLIC"`). Throws on unrecognized values.
+ */
+export function parseRouterNetwork(
+  input?: string | null,
+): "TESTNET" | "PUBLIC" {
+  if (!input || !input.trim()) {
+    return isMainnet() ? "PUBLIC" : "TESTNET";
+  }
+  const normalized = input.trim().toUpperCase();
+  if (normalized === "TESTNET") return "TESTNET";
+  if (normalized === "PUBLIC" || normalized === "MAINNET") return "PUBLIC";
+  throw new Error(
+    `Unsupported network "${input}" (expected TESTNET, PUBLIC, or MAINNET)`,
+  );
 }
 
 /**
  * Returns the active `TellaDepositRouter` contract ID (`C...`) if deployed,
- * falling back to `STELLAR_DEPOSIT_ROUTER_CONTRACT_ID` env override or the
- * committed network deployment manifest.
+ * checking per-network env overrides, `STELLAR_DEPOSIT_ROUTER_CONTRACT_ID`
+ * (when targeting the active env network), and the committed network manifest.
  */
 export function getDepositRouterContractId(
   networkOverride?: "TESTNET" | "PUBLIC",
 ): string | null {
-  const override = process.env.STELLAR_DEPOSIT_ROUTER_CONTRACT_ID?.trim();
-  if (override && StrKey.isValidContract(override)) {
-    return override;
+  const targetNetwork = networkOverride ?? (isMainnet() ? "PUBLIC" : "TESTNET");
+  const activeNetwork = isMainnet() ? "PUBLIC" : "TESTNET";
+
+  const scopedOverride =
+    targetNetwork === "PUBLIC"
+      ? process.env.STELLAR_MAINNET_DEPOSIT_ROUTER_CONTRACT_ID?.trim()
+      : process.env.STELLAR_TESTNET_DEPOSIT_ROUTER_CONTRACT_ID?.trim();
+  if (scopedOverride && StrKey.isValidContract(scopedOverride)) {
+    return scopedOverride;
   }
-  const useMainnet = networkOverride ? networkOverride === "PUBLIC" : isMainnet();
+
+  if (!networkOverride || targetNetwork === activeNetwork) {
+    const override = process.env.STELLAR_DEPOSIT_ROUTER_CONTRACT_ID?.trim();
+    if (override && StrKey.isValidContract(override)) {
+      return override;
+    }
+  }
+
   const manifest = (
-    useMainnet ? mainnetManifest : testnetManifest
+    targetNetwork === "PUBLIC" ? mainnetManifest : testnetManifest
   ) as RouterManifestLike;
   const candidate = manifest.depositRouterContractId?.trim();
   if (candidate && StrKey.isValidContract(candidate)) {
     return candidate;
   }
   return null;
+}
+
+/**
+ * Resolves full network-aware router & RPC verification metadata for either
+ * Testnet or Mainnet (strictly read-only on Mainnet).
+ */
+export function resolveDepositRouter(
+  networkOverride?: "TESTNET" | "PUBLIC",
+): ResolvedDepositRouter {
+  const network = networkOverride ?? (isMainnet() ? "PUBLIC" : "TESTNET");
+  const isPublic = network === "PUBLIC";
+  const manifest = (
+    isPublic ? mainnetManifest : testnetManifest
+  ) as RouterManifestLike;
+
+  const routerContractId = getDepositRouterContractId(network);
+  const rpcUrl = isPublic
+    ? process.env.STELLAR_MAINNET_RPC_URL?.trim() ||
+      (isMainnet() ? process.env.STELLAR_RPC_URL?.trim() : "") ||
+      DEFAULT_MAINNET_RPC_URL
+    : process.env.STELLAR_TESTNET_RPC_URL?.trim() ||
+      (!isMainnet() ? process.env.STELLAR_RPC_URL?.trim() : "") ||
+      DEFAULT_TESTNET_RPC_URL;
+
+  return {
+    network,
+    routerContractId,
+    policyContractId: manifest.contractId,
+    effectiveContractId: routerContractId || manifest.contractId,
+    hasDedicatedRouter: Boolean(routerContractId),
+    rpcUrl,
+    explorerNetwork: isPublic ? "public" : "testnet",
+    readOnly: isPublic,
+  };
 }
 
 /**
