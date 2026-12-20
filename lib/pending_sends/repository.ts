@@ -110,3 +110,41 @@ export async function deletePendingSend(id: string): Promise<void> {
   const { error } = await supabase.from("tella_pending_send").delete().eq("id", id);
   if (error) throw new Error(`deletePendingSend failed: ${error.message}`);
 }
+
+/**
+ * Count expired, unclaimed pending sends eligible for cleanup without
+ * deleting them (used by `/api/cron/cleanup?dryRun=true`).
+ */
+export async function countExpiredPendingSends(
+  beforeIso: string = new Date().toISOString(),
+): Promise<number> {
+  const supabase = getSupabaseAdmin();
+  const { count, error } = await supabase
+    .from("tella_pending_send")
+    .select("id", { count: "exact", head: true })
+    .lt("expires_at", beforeIso)
+    .is("claimed_at", null);
+
+  if (error) throw new Error(`countExpiredPendingSends failed: ${error.message}`);
+  return count ?? 0;
+}
+
+/**
+ * Delete expired, unclaimed pending sends and return the exact deleted row
+ * count. Claimed rows (in-flight or unresolved 'unknown' outcomes) are never
+ * removed by this query.
+ */
+export async function purgeExpiredPendingSends(
+  beforeIso: string = new Date().toISOString(),
+): Promise<number> {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("tella_pending_send")
+    .delete()
+    .lt("expires_at", beforeIso)
+    .is("claimed_at", null)
+    .select("id");
+
+  if (error) throw new Error(`purgeExpiredPendingSends failed: ${error.message}`);
+  return data?.length ?? 0;
+}
