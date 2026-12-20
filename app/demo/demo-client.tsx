@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useSyncExternalStore } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
+import { StrKey } from "@stellar/stellar-sdk";
 import {
   connectLobstrWallet,
   connectMetaMaskStellar,
@@ -11,6 +12,22 @@ import {
   type StellarWalletId,
   type WalletOption,
 } from "@/lib/wallet/wallets-kit";
+import {
+  MAX_DELEGATE_ALLOWED_RECIPIENTS,
+  buildAuthorizeDelegatePreview,
+} from "@/lib/wallet/cap71-delegate";
+
+const DEFAULT_SAMPLE_OWNER =
+  "GC4KBZJUQDIYHXU6X3TR5FURGOVZY67JWVH77A2SF3L5EEJ2GE3RQHOS";
+const DEFAULT_SAMPLE_DELEGATE =
+  "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+
+const EXPIRY_PRESETS = [
+  { label: "24 hours", seconds: 24 * 60 * 60 },
+  { label: "7 days", seconds: 7 * 24 * 60 * 60 },
+  { label: "30 days", seconds: 30 * 24 * 60 * 60 },
+  { label: "No expiry (0)", seconds: 0 },
+] as const;
 
 const EMPTY_WALLETS: WalletOption[] = [];
 let cachedClientWallets: WalletOption[] | null = null;
@@ -81,6 +98,72 @@ export function DemoClient({
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<SandboxResult | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  // CAP-71 Delegated Policy Builder state
+  const [policyOwner, setPolicyOwner] = useState(DEFAULT_SAMPLE_OWNER);
+  const [delegateAddress, setDelegateAddress] = useState(DEFAULT_SAMPLE_DELEGATE);
+  const [maxSingleUsdc, setMaxSingleUsdc] = useState("25");
+  const [dailyLimitUsdc, setDailyLimitUsdc] = useState("100");
+  const [expiryOffsetSecs, setExpiryOffsetSecs] = useState<number>(7 * 24 * 60 * 60);
+  const [baseNowUnix] = useState<number>(() => Math.floor(Date.now() / 1000));
+  const [allowedRecipients, setAllowedRecipients] = useState<string[]>([]);
+  const [recipientDraft, setRecipientDraft] = useState("");
+  const [recipientError, setRecipientError] = useState<string | null>(null);
+
+  const effectiveOwner = connected?.publicKey || policyOwner;
+  const expiresAtUnix = expiryOffsetSecs === 0 ? 0 : baseNowUnix + expiryOffsetSecs;
+
+  const delegatePreview = useMemo(
+    () =>
+      buildAuthorizeDelegatePreview(
+        {
+          contractId: testnetPolicyContractId,
+          ownerAddress: effectiveOwner,
+          delegateAddress,
+          maxSingleUsdc,
+          dailyLimitUsdc,
+          expiresAtUnix,
+          allowedRecipients,
+        },
+        baseNowUnix,
+      ),
+    [
+      testnetPolicyContractId,
+      effectiveOwner,
+      delegateAddress,
+      maxSingleUsdc,
+      dailyLimitUsdc,
+      expiresAtUnix,
+      allowedRecipients,
+      baseNowUnix,
+    ],
+  );
+
+  function handleAddRecipient() {
+    const candidate = recipientDraft.trim();
+    if (allowedRecipients.length >= MAX_DELEGATE_ALLOWED_RECIPIENTS) {
+      setRecipientError(
+        `Maximum ${MAX_DELEGATE_ALLOWED_RECIPIENTS} recipients allowed on-chain.`,
+      );
+      return;
+    }
+    if (!StrKey.isValidEd25519PublicKey(candidate)) {
+      setRecipientError("Enter a valid Stellar G... public key.");
+      return;
+    }
+    if (allowedRecipients.includes(candidate)) {
+      setRecipientError("That recipient is already in the allowlist.");
+      return;
+    }
+    setAllowedRecipients((prev) => [...prev, candidate]);
+    setRecipientDraft("");
+    setRecipientError(null);
+  }
+
+  function handleRemoveRecipient(address: string) {
+    setAllowedRecipients((prev) => prev.filter((item) => item !== address));
+    setRecipientError(null);
+  }
 
   async function copyText(key: string, value: string) {
     try {
@@ -479,6 +562,264 @@ pnpm tella send --to ${handle.trim() || "@judge_demo"} --usdc 5 --dry-run`}
           </div>
         </section>
       </div>
+
+      {/* Section 3: Live CAP-71 Delegated-Policy Builder & XDR Inspector */}
+      <section className="mt-8 rounded-3xl border border-ink-900/10 bg-white p-6 shadow-sm sm:p-8">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <span className="inline-flex items-center rounded-full border border-purple-600/20 bg-purple-50 px-3 py-1 text-xs font-semibold text-purple-800">
+              CAP-71 Delegated Policy · Soroban XDR Inspector
+            </span>
+            <h2 className="mt-2 font-display text-2xl font-semibold text-ink-900">
+              3. CAP-71 Delegated Policy Builder &amp; XDR Inspector
+            </h2>
+            <p className="mt-1 max-w-3xl text-sm text-ink-600">
+              Configure a bounded <code className="rounded bg-ink-900/5 px-1.5 py-0.5 text-xs">authorize_delegate</code>{" "}
+              policy for AI agents or trusted delegates and inspect the exact Soroban{" "}
+              <code className="rounded bg-ink-900/5 px-1.5 py-0.5 text-xs">ScVal</code> arguments,
+              base64 operation XDR, and on-chain safety invariants.
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-6 grid gap-6 lg:grid-cols-12">
+          {/* Builder Controls */}
+          <div className="space-y-4 lg:col-span-5">
+            <div>
+              <label
+                htmlFor="cap71-owner"
+                className="block text-xs font-semibold uppercase tracking-wider text-ink-500"
+              >
+                Owner Address (G...)
+              </label>
+              <input
+                id="cap71-owner"
+                type="text"
+                value={effectiveOwner}
+                onChange={(e) => setPolicyOwner(e.target.value)}
+                disabled={Boolean(connected?.publicKey)}
+                className="mt-1 w-full rounded-xl border border-ink-900/15 bg-surface-50 px-3 py-2 font-mono text-xs text-ink-900 outline-none focus:border-blue-600 disabled:opacity-70"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="cap71-delegate"
+                className="block text-xs font-semibold uppercase tracking-wider text-ink-500"
+              >
+                Delegate Address (G...)
+              </label>
+              <input
+                id="cap71-delegate"
+                type="text"
+                value={delegateAddress}
+                onChange={(e) => setDelegateAddress(e.target.value)}
+                placeholder="G..."
+                className="mt-1 w-full rounded-xl border border-ink-900/15 bg-surface-50 px-3 py-2 font-mono text-xs text-ink-900 outline-none focus:border-blue-600"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="cap71-max-single"
+                  className="block text-xs font-semibold uppercase tracking-wider text-ink-500"
+                >
+                  Single-Tx Cap (USDC)
+                </label>
+                <input
+                  id="cap71-max-single"
+                  type="text"
+                  inputMode="decimal"
+                  value={maxSingleUsdc}
+                  onChange={(e) => setMaxSingleUsdc(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-ink-900/15 bg-surface-50 px-3 py-2 text-sm font-medium text-ink-900 outline-none focus:border-blue-600"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="cap71-daily-limit"
+                  className="block text-xs font-semibold uppercase tracking-wider text-ink-500"
+                >
+                  24h Daily Cap (USDC)
+                </label>
+                <input
+                  id="cap71-daily-limit"
+                  type="text"
+                  inputMode="decimal"
+                  value={dailyLimitUsdc}
+                  onChange={(e) => setDailyLimitUsdc(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-ink-900/15 bg-surface-50 px-3 py-2 text-sm font-medium text-ink-900 outline-none focus:border-blue-600"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="cap71-expiry"
+                className="block text-xs font-semibold uppercase tracking-wider text-ink-500"
+              >
+                Delegation Expiry
+              </label>
+              <select
+                id="cap71-expiry"
+                value={expiryOffsetSecs}
+                onChange={(e) => setExpiryOffsetSecs(Number(e.target.value))}
+                className="mt-1 w-full rounded-xl border border-ink-900/15 bg-surface-50 px-3 py-2 text-sm font-medium text-ink-900 outline-none focus:border-blue-600"
+              >
+                {EXPIRY_PRESETS.map((preset) => (
+                  <option key={preset.label} value={preset.seconds}>
+                    {preset.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between">
+                <label
+                  htmlFor="cap71-recipient"
+                  className="block text-xs font-semibold uppercase tracking-wider text-ink-500"
+                >
+                  Allowed Recipients (Optional Allowlist)
+                </label>
+                <span className="text-xs font-medium text-ink-500">
+                  {allowedRecipients.length} / {MAX_DELEGATE_ALLOWED_RECIPIENTS} max
+                </span>
+              </div>
+              <div className="mt-1 flex gap-2">
+                <input
+                  id="cap71-recipient"
+                  type="text"
+                  value={recipientDraft}
+                  onChange={(e) => {
+                    setRecipientDraft(e.target.value);
+                    setRecipientError(null);
+                  }}
+                  disabled={allowedRecipients.length >= MAX_DELEGATE_ALLOWED_RECIPIENTS}
+                  placeholder="Add recipient G... address"
+                  className="min-w-0 flex-1 rounded-xl border border-ink-900/15 bg-surface-50 px-3 py-2 font-mono text-xs text-ink-900 outline-none focus:border-blue-600 disabled:opacity-50"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddRecipient}
+                  disabled={
+                    !recipientDraft.trim() ||
+                    allowedRecipients.length >= MAX_DELEGATE_ALLOWED_RECIPIENTS
+                  }
+                  className="rounded-xl bg-ink-900 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-ink-800 disabled:opacity-40"
+                >
+                  Add
+                </button>
+              </div>
+              {recipientError && (
+                <p className="mt-1 text-xs text-red-700">{recipientError}</p>
+              )}
+              {allowedRecipients.length > 0 && (
+                <ul className="mt-2 space-y-1.5">
+                  {allowedRecipients.map((addr) => (
+                    <li
+                      key={addr}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-ink-900/10 bg-surface-50 px-2.5 py-1.5 text-xs"
+                    >
+                      <span className="truncate font-mono text-ink-800">{addr}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveRecipient(addr)}
+                        className="shrink-0 font-semibold text-red-700 hover:underline"
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+
+          {/* XDR & Invariant Inspector */}
+          <div className="space-y-4 lg:col-span-7">
+            {delegatePreview.ok ? (
+              <>
+                <div className="rounded-2xl border border-ink-900/10 bg-surface-50 p-4">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-ink-500">
+                    Soroban Arguments — authorize_delegate
+                  </p>
+                  <div className="mt-3 space-y-2">
+                    {delegatePreview.args.map((arg) => (
+                      <div
+                        key={arg.name}
+                        className="rounded-xl border border-ink-900/10 bg-white p-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <code className="font-semibold text-ink-900">{arg.name}</code>
+                          <span className="rounded bg-ink-900/5 px-1.5 py-0.5 font-mono text-[11px] text-ink-600">
+                            {arg.sorobanType}
+                          </span>
+                        </div>
+                        <p className="mt-1 break-all font-mono text-[11px] text-ink-700">
+                          {arg.displayValue}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl bg-ink-900 p-4 text-surface-50">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-surface-50/70">
+                      InvokeHostFunction Operation XDR (Base64)
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copyText("cap71-xdr", delegatePreview.operationXdrBase64)
+                        }
+                        className="rounded-md bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/20"
+                      >
+                        {copiedField === "cap71-xdr" ? "Copied XDR ✓" : "Copy XDR"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => copyText("cap71-cli", delegatePreview.cliCommand)}
+                        className="rounded-md bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/20"
+                      >
+                        {copiedField === "cap71-cli" ? "Copied CLI ✓" : "Copy CLI"}
+                      </button>
+                    </div>
+                  </div>
+                  <p className="mt-2 break-all font-mono text-[11px] leading-relaxed text-emerald-300">
+                    {delegatePreview.operationXdrBase64}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-emerald-600/20 bg-emerald-50/60 p-4">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-emerald-900">
+                    Verified On-Chain Safety Invariants
+                  </p>
+                  <ul className="mt-2 space-y-1 text-xs text-emerald-900">
+                    {delegatePreview.invariants.map((inv) => (
+                      <li key={inv}>✓ {inv}</li>
+                    ))}
+                  </ul>
+                </div>
+              </>
+            ) : (
+              <div className="rounded-2xl border border-red-200 bg-red-50 p-4">
+                <p className="text-xs font-semibold uppercase tracking-wider text-red-900">
+                  Fix policy validation issues to build XDR
+                </p>
+                <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-red-800">
+                  {delegatePreview.errors.map((err) => (
+                    <li key={err}>{err}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

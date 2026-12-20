@@ -20,6 +20,15 @@ import { decryptSecretKey } from "@/lib/wallet/secret-envelope";
 import testnetManifest from "@/.deployments/testnet.json";
 import mainnetManifest from "@/.deployments/mainnet.json";
 
+export {
+  MAX_DELEGATE_ALLOWED_RECIPIENTS,
+  buildAuthorizeDelegatePreview,
+  type AuthorizeDelegatePreview,
+  type AuthorizeDelegateValidationError,
+  type DelegatePolicyArgPreview,
+  type DelegatePolicyInput,
+} from "./cap71-delegate";
+
 /**
  * Typed Stellar RPC wrapper for `contracts/tella-policy` (`TellaPolicyContract`).
  *

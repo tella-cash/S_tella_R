@@ -3,7 +3,13 @@
  * Run with `pnpm test`. Exits non-zero on any failure.
  */
 
-import { getPolicyContractId, usdcToStroops } from "./policy-contract";
+import {
+  MAX_DELEGATE_ALLOWED_RECIPIENTS,
+  buildAuthorizeDelegatePreview,
+  getPolicyContractId,
+  usdcToStroops,
+} from "./policy-contract";
+import { Keypair } from "@stellar/stellar-sdk";
 import { stellarRpcUrl, usdcSacAddress } from "./network";
 
 const SAMPLE_CONTRACT =
@@ -105,6 +111,74 @@ const CHECKS: Check[] = [
       withEnv({ STELLAR_NETWORK: "TESTNET", STELLAR_USDC_SAC_ADDRESS: undefined }, () =>
         usdcSacAddress().startsWith("CBIEL"),
       ),
+  ],
+  [
+    "buildAuthorizeDelegatePreview encodes valid CAP-71 arguments and base64 XDR",
+    () => {
+      const owner = Keypair.random().publicKey();
+      const delegate = Keypair.random().publicKey();
+      const recipient = Keypair.random().publicKey();
+      const preview = buildAuthorizeDelegatePreview(
+        {
+          contractId: SAMPLE_CONTRACT,
+          ownerAddress: owner,
+          delegateAddress: delegate,
+          maxSingleUsdc: "10",
+          dailyLimitUsdc: "50",
+          expiresAtUnix: 2_000_000_000,
+          allowedRecipients: [recipient],
+        },
+        1_900_000_000,
+      );
+      return (
+        preview.ok &&
+        preview.method === "authorize_delegate" &&
+        preview.args.length === 6 &&
+        preview.operationXdrBase64.length > 20 &&
+        preview.cliCommand.includes("authorize_delegate")
+      );
+    },
+  ],
+  [
+    "buildAuthorizeDelegatePreview rejects invalid G... keys, non-positive amounts, and >10 recipients",
+    () => {
+      const owner = Keypair.random().publicKey();
+      const delegate = Keypair.random().publicKey();
+      const elevenRecipients = Array.from(
+        { length: MAX_DELEGATE_ALLOWED_RECIPIENTS + 1 },
+        () => Keypair.random().publicKey(),
+      );
+      const res = buildAuthorizeDelegatePreview(
+        {
+          contractId: SAMPLE_CONTRACT,
+          ownerAddress: owner,
+          delegateAddress: "NOT_A_VALID_G_ADDRESS",
+          maxSingleUsdc: "0",
+          dailyLimitUsdc: "-5",
+          expiresAtUnix: 100,
+          allowedRecipients: elevenRecipients,
+        },
+        1_900_000_000,
+      );
+      return (
+        !res.ok &&
+        res.errors.some((e) => e.includes("Delegate address")) &&
+        res.errors.some((e) => e.includes("greater than 0")) &&
+        res.errors.some((e) => e.includes("10 recipients")) &&
+        !buildAuthorizeDelegatePreview(
+          {
+            contractId: SAMPLE_CONTRACT,
+            ownerAddress: owner,
+            delegateAddress: delegate,
+            maxSingleUsdc: "60",
+            dailyLimitUsdc: "50",
+            expiresAtUnix: 0,
+            allowedRecipients: [],
+          },
+          1_900_000_000,
+        ).ok
+      );
+    },
   ],
 ];
 
