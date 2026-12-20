@@ -11,6 +11,7 @@ import {
 } from "@/lib/webauthn/server";
 import {
   consumeChallenge,
+  sanitizeDeviceLabel,
   saveCredential,
 } from "@/lib/webauthn/repository";
 import { notifyUser } from "@/lib/messaging/notify";
@@ -36,6 +37,7 @@ export async function POST(request: Request) {
   const parsed = await readJson<{
     token?: string;
     response?: RegistrationResponseJSON;
+    deviceLabel?: string;
   }>(request);
   if (!parsed.ok) return parsed.response;
   const body = parsed.body;
@@ -88,13 +90,17 @@ export async function POST(request: Request) {
   }
 
   const { credential } = verification.registrationInfo;
+  const deviceLabel =
+    sanitizeDeviceLabel(body.deviceLabel) ??
+    sanitizeDeviceLabel(deviceLabelFromRequest(request));
+
   await saveCredential({
     userId: ctx.user.id,
     credentialId: credential.id,
     publicKey: encodePublicKey(credential.publicKey),
     counter: credential.counter,
     transports: credential.transports ?? null,
-    deviceLabel: deviceLabelFromRequest(request),
+    deviceLabel,
   });
 
   // Notify the user in chat that their biometrics / passkey are now stored.

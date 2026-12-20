@@ -6,6 +6,7 @@ import {
   sendFailureStatus,
 } from "@/lib/sends/execute";
 import { sendReceiptAndFollowUp } from "@/lib/sends/follow-up";
+import { explorerTxUrl } from "@/lib/wallet/network";
 
 /**
  * Run a send that's just been authorized (biometric assertion or fresh
@@ -36,6 +37,7 @@ export async function completeConfirmedSend(
   return NextResponse.json({
     ok: true,
     transactionId: result.transactionId,
+    explorerUrl: explorerTxUrl(result.transactionId),
     amount: result.amount,
   });
 }

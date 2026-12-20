@@ -19,6 +19,27 @@ export interface StoredCredential {
 export type ChallengeKind = "registration" | "authentication";
 
 const CHALLENGE_TTL_SECONDS = 300;
+export const MAX_DEVICE_LABEL_LENGTH = 64;
+
+/**
+ * Sanitizes a user- or UA-supplied passkey device label before persistence:
+ * strips HTML tags / angle brackets and control characters, collapses
+ * whitespace, and enforces the 64-character ceiling.
+ */
+export function sanitizeDeviceLabel(
+  input: string | null | undefined,
+): string | null {
+  if (typeof input !== "string") return null;
+  const cleaned = input
+    .replace(/<[^>]*>/g, "")
+    .replace(/[<>]/g, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_DEVICE_LABEL_LENGTH)
+    .trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
 
 export async function listCredentials(
   userId: string,
@@ -104,7 +125,7 @@ export async function saveCredential(args: {
     public_key: args.publicKey,
     counter: args.counter,
     transports: args.transports,
-    device_label: args.deviceLabel,
+    device_label: sanitizeDeviceLabel(args.deviceLabel),
   });
 
   if (error) throw new Error(`saveCredential: ${error.message}`);

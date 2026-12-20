@@ -21,7 +21,7 @@ type Stage =
   | { kind: "choose" }
   | { kind: "pin"; mode: "setup" | "verify" }
   | { kind: "working"; label: string; phase: "auth" | "sending" }
-  | { kind: "success"; reference: string }
+  | { kind: "success"; reference: string; transactionId: string; explorerUrl: string | null }
   /**
    * Authorized, above the hold threshold, executing in 24 hours.
    *
@@ -45,8 +45,48 @@ type Stage =
  * different message" — it does now.
  */
 type ConfirmOutcome =
-  | { kind: "sent"; reference: string }
+  | { kind: "sent"; reference: string; transactionId: string; explorerUrl: string | null }
   | { kind: "queued"; message: string };
+
+const MAX_DEVICE_LABEL_LENGTH = 64;
+
+function sanitizeClientDeviceLabel(raw: string): string {
+  return raw
+    .replace(/<[^>]*>/g, "")
+    .replace(/[<>]/g, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_DEVICE_LABEL_LENGTH);
+}
+
+function detectBrowserDeviceLabel(): string {
+  if (typeof navigator === "undefined") return "";
+  const ua = navigator.userAgent || "";
+  const browser = /edg/i.test(ua)
+    ? "Edge"
+    : /crios|chrome/i.test(ua)
+      ? "Chrome"
+      : /fxios|firefox/i.test(ua)
+        ? "Firefox"
+        : /safari/i.test(ua)
+          ? "Safari"
+          : "Browser";
+  const platform = /iphone/i.test(ua)
+    ? "iPhone"
+    : /ipad/i.test(ua)
+      ? "iPad"
+      : /android/i.test(ua)
+        ? "Android"
+        : /macintosh|mac os/i.test(ua)
+          ? "Mac"
+          : /windows/i.test(ua)
+            ? "Windows"
+            : /linux/i.test(ua)
+              ? "Linux"
+              : "Device";
+  return `${browser} on ${platform}`;
+}
 
 const EASE = [0.16, 1, 0.3, 1] as const;
 
@@ -86,10 +126,18 @@ export function ConfirmClient({
   returnTo: ReturnTarget;
 }) {
   const [stage, setStage] = useState<Stage>({ kind: "choose" });
+  const [deviceLabel, setDeviceLabel] = useState<string>("");
   const webauthnReady = useWebAuthnReady();
   // Synchronous re-entry guard so a fast double-tap can't kick off two
   // ceremonies (and two send attempts) before the UI swaps to "working".
   const busyRef = useRef(false);
+
+  const suggestedDeviceLabel = useSyncExternalStore(
+    NOOP_SUBSCRIBE,
+    () => detectBrowserDeviceLabel(),
+    () => "",
+  );
+  const resolvedDeviceLabel = deviceLabel || suggestedDeviceLabel;
 
   // Biometric is offered when the user already has a passkey (authenticate),
   // or when they have no factor at all (first enrollment). It is NOT offered
@@ -166,9 +214,11 @@ export function ConfirmClient({
         );
         const attestation = await startRegistration({ optionsJSON: options });
         setStage({ kind: "working", label: "Sending…", phase: "sending" });
+        const cleanedLabel = sanitizeClientDeviceLabel(resolvedDeviceLabel);
         const outcome = await postConfirm("/api/confirm/webauthn/register/verify", {
           token,
           response: attestation,
+          ...(cleanedLabel ? { deviceLabel: cleanedLabel } : {}),
         });
         setStage(stageFor(outcome));
       }
@@ -243,6 +293,9 @@ export function ConfirmClient({
             {effectiveStage.kind === "success" && (
               <SuccessView
                 reference={effectiveStage.reference}
+                transactionId={effectiveStage.transactionId}
+                explorerUrl={effectiveStage.explorerUrl}
+                summary={summary}
                 returnTo={returnTo}
               />
             )}
@@ -259,6 +312,8 @@ export function ConfirmClient({
               <ChooseView
                 hasPasskey={hasPasskey}
                 canUsePin={canUsePin}
+                deviceLabel={resolvedDeviceLabel}
+                onDeviceLabelChange={setDeviceLabel}
                 onBiometric={runBiometric}
                 onUsePin={() => setStage(pinStage)}
               />
@@ -286,12 +341,16 @@ export function ConfirmClient({
 function ChooseView({
   hasPasskey,
   canUsePin,
+  deviceLabel,
+  onDeviceLabelChange,
   onBiometric,
   onUsePin,
 }: {
   hasPasskey: boolean;
   /** False for a passkey-only account, where the PIN routes refuse. */
   canUsePin: boolean;
+  deviceLabel: string;
+  onDeviceLabelChange: (next: string) => void;
   onBiometric: () => void;
   onUsePin: () => void;
 }) {
@@ -306,6 +365,29 @@ function ChooseView({
           ? "Authorize this send with Face ID, your fingerprint, or your device passkey."
           : "Authorize with Face ID or your fingerprint. Set it up once — it then works across your devices."}
       </p>
+
+      {!hasPasskey && (
+        <div className="space-y-1">
+          <label
+            htmlFor="passkey-device-label"
+            className="block text-xs font-medium text-ink-500"
+          >
+            Passkey device label (optional)
+          </label>
+          <input
+            id="passkey-device-label"
+            type="text"
+            value={deviceLabel}
+            onChange={(e) =>
+              onDeviceLabelChange(e.target.value.slice(0, MAX_DEVICE_LABEL_LENGTH))
+            }
+            maxLength={MAX_DEVICE_LABEL_LENGTH}
+            disabled={clicked}
+            placeholder="e.g. Safari on iPhone"
+            className="w-full rounded-xl border border-ink-200 bg-surface-0 px-3.5 py-2.5 text-sm text-ink-900 outline-none transition focus:border-accent-500 focus:ring-4 focus:ring-accent-100 disabled:opacity-60"
+          />
+        </div>
+      )}
 
       <button
         onClick={() => {
@@ -529,27 +611,43 @@ function WorkingView({
 
 function SuccessView({
   reference,
+  transactionId,
+  explorerUrl,
+  summary,
   returnTo,
 }: {
   reference: string;
+  transactionId: string;
+  explorerUrl: string | null;
+  summary: SendSummary;
   returnTo: ReturnTarget;
 }) {
   const { url, label } = returnTo;
+  const [copied, setCopied] = useState(false);
+  const [autoRedirectCancelled, setAutoRedirectCancelled] = useState(false);
 
-  // Bounce back to the chat this send was started from — not to WhatsApp by
-  // default, which used to throw a Telegram sender into a different app
-  // entirely, away from the receipt that was about to arrive.
-  //
-  // Only when there is somewhere to go: a channel with no configured deep
-  // link leaves the user on this page, which tells them the send succeeded,
-  // rather than navigating them to a URL that opens nothing.
+  // Bounce back to the chat this send was started from unless the user
+  // interacts with the on-chain receipt card (e.g., copying the receipt link).
   useEffect(() => {
-    if (!url) return;
+    if (!url || autoRedirectCancelled) return;
     const t = window.setTimeout(() => {
       window.location.href = url;
-    }, 1600);
+    }, 3200);
     return () => window.clearTimeout(t);
-  }, [url]);
+  }, [url, autoRedirectCancelled]);
+
+  async function handleCopyReceipt() {
+    const shareTarget = explorerUrl || transactionId || reference;
+    if (!shareTarget) return;
+    setAutoRedirectCancelled(true);
+    try {
+      await navigator.clipboard.writeText(shareTarget);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Clipboard may be blocked in embedded webviews; user can still tap the link.
+    }
+  }
 
   return (
     <div className="py-2 text-center">
@@ -561,13 +659,54 @@ function SuccessView({
       >
         <CheckIcon className="h-7 w-7" />
       </motion.div>
-      <p className="mt-6 font-display text-3xl text-ink-900">Sent</p>
-      <p className="mt-1 text-sm text-ink-500">
-        Reference{" "}
-        <code className="font-mono text-ink-700">{reference}</code>
-      </p>
-      {url && (
-        <div className="mt-6 flex items-center justify-center gap-2 text-xs text-ink-400">
+      <p className="mt-5 font-display text-3xl text-ink-900">Sent</p>
+
+      {/* Post-send confirmation receipt card */}
+      <div className="mt-4 rounded-2xl border border-ink-200/70 bg-surface-0 p-4 text-left shadow-sm">
+        <div className="flex items-center justify-between text-xs text-ink-500">
+          <span>Amount</span>
+          <span className="font-semibold text-ink-900">
+            {summary.amount} {summary.token}
+          </span>
+        </div>
+        <div className="mt-2 flex items-center justify-between text-xs text-ink-500">
+          <span>Recipient</span>
+          <span className="truncate pl-4 font-medium text-ink-800">
+            {summary.recipientLabel}
+          </span>
+        </div>
+        <div className="mt-2 flex items-center justify-between text-xs text-ink-500">
+          <span>Reference</span>
+          <code className="font-mono text-ink-700">{reference || "—"}</code>
+        </div>
+
+        {(explorerUrl || transactionId) && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-ink-200/60 pt-3">
+            {explorerUrl && (
+              <a
+                href={explorerUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setAutoRedirectCancelled(true)}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-ink-200 px-3 py-2 text-xs font-medium text-ink-800 transition-colors hover:bg-surface-100"
+              >
+                View on Stellar Expert
+                <ArrowIcon className="h-3.5 w-3.5" />
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={handleCopyReceipt}
+              className="inline-flex items-center justify-center rounded-xl border border-ink-200 px-3 py-2 text-xs font-medium text-ink-700 transition-colors hover:bg-surface-100"
+            >
+              {copied ? "Copied link" : "Copy receipt link"}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {url && !autoRedirectCancelled && (
+        <div className="mt-5 flex items-center justify-center gap-2 text-xs text-ink-400">
           <Spinner small />
           Taking you back to {label}…
         </div>
@@ -575,7 +714,7 @@ function SuccessView({
       {url && (
         <a
           href={url}
-          className="mt-5 inline-flex items-center justify-center gap-2 rounded-2xl bg-ink-900 px-6 py-3 text-sm font-medium text-surface-50 transition-transform active:scale-[0.98]"
+          className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-ink-900 px-6 py-3 text-sm font-medium text-surface-50 transition-transform active:scale-[0.98]"
         >
           Back to {label}
           <ArrowIcon className="h-4 w-4" />
@@ -842,6 +981,7 @@ async function readConfirmOutcome(res: Response): Promise<ConfirmOutcome> {
     reason?: string;
     error?: string;
     transactionId?: string;
+    explorerUrl?: string;
   };
 
   // A 2xx that is explicitly not ok. Today that is only "held"; matching on
@@ -851,13 +991,30 @@ async function readConfirmOutcome(res: Response): Promise<ConfirmOutcome> {
     return { kind: "queued", message: data.error ?? HELD_FALLBACK };
   }
 
-  return { kind: "sent", reference: String(data.transactionId ?? "").slice(0, 8) };
+  const transactionId = String(data.transactionId ?? "");
+  const explorerUrl =
+    typeof data.explorerUrl === "string" &&
+    /^https:\/\//i.test(data.explorerUrl)
+      ? data.explorerUrl
+      : null;
+
+  return {
+    kind: "sent",
+    reference: transactionId.slice(0, 8),
+    transactionId,
+    explorerUrl,
+  };
 }
 
 function stageFor(outcome: ConfirmOutcome): Stage {
   return outcome.kind === "queued"
     ? { kind: "queued", message: outcome.message }
-    : { kind: "success", reference: outcome.reference };
+    : {
+        kind: "success",
+        reference: outcome.reference,
+        transactionId: outcome.transactionId,
+        explorerUrl: outcome.explorerUrl,
+      };
 }
 
 /** Turn raw WebAuthn/DOM errors into something a person can act on. */
