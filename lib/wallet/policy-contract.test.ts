@@ -3,7 +3,13 @@
  * Run with `pnpm test`. Exits non-zero on any failure.
  */
 
-import { getPolicyContractId, usdcToStroops } from "./policy-contract";
+import { scValToNative } from "@stellar/stellar-sdk";
+import {
+  buildPolicyFreezeCall,
+  buildPolicyUnfreezeCall,
+  getPolicyContractId,
+  usdcToStroops,
+} from "./policy-contract";
 import { stellarRpcUrl, usdcSacAddress } from "./network";
 
 const SAMPLE_CONTRACT =
@@ -104,6 +110,42 @@ const CHECKS: Check[] = [
       ) &&
       withEnv({ STELLAR_NETWORK: "TESTNET", STELLAR_USDC_SAC_ADDRESS: undefined }, () =>
         usdcSacAddress().startsWith("CBIEL"),
+      ),
+  ],
+  [
+    "buildPolicyFreezeCall encodes owner and caller addresses for freeze()",
+    () => {
+      const owner = "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6";
+      const guardian = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+      const call = buildPolicyFreezeCall(owner, guardian);
+      return (
+        call.method === "freeze" &&
+        call.args.length === 2 &&
+        scValToNative(call.args[0]) === owner &&
+        scValToNative(call.args[1]) === guardian
+      );
+    },
+  ],
+  [
+    "buildPolicyUnfreezeCall encodes owner address for unfreeze()",
+    () => {
+      const owner = "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6";
+      const call = buildPolicyUnfreezeCall(owner);
+      return (
+        call.method === "unfreeze" &&
+        call.args.length === 1 &&
+        scValToNative(call.args[0]) === owner
+      );
+    },
+  ],
+  [
+    "buildPolicyFreezeCall rejects invalid owner address",
+    () =>
+      throws(() =>
+        buildPolicyFreezeCall(
+          "INVALID",
+          "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6",
+        ),
       ),
   ],
 ];

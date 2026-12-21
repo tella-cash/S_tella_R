@@ -200,6 +200,36 @@ export async function invokePolicySendOrHold({
   });
 }
 
+/**
+ * Builds the `TellaPolicyContract.freeze(owner, caller)` method name & ScVal arguments.
+ * Exported separately so unit tests can assert exact call arguments without RPC I/O.
+ */
+export function buildPolicyFreezeCall(
+  ownerAddress: string,
+  callerAddress: string,
+): { method: "freeze"; args: xdr.ScVal[] } {
+  return {
+    method: "freeze",
+    args: [
+      new Address(ownerAddress).toScVal(),
+      new Address(callerAddress).toScVal(),
+    ],
+  };
+}
+
+/**
+ * Builds the `TellaPolicyContract.unfreeze(owner)` method name & ScVal arguments.
+ * Exported separately so unit tests can assert exact call arguments without RPC I/O.
+ */
+export function buildPolicyUnfreezeCall(
+  ownerAddress: string,
+): { method: "unfreeze"; args: xdr.ScVal[] } {
+  return {
+    method: "unfreeze",
+    args: [new Address(ownerAddress).toScVal()],
+  };
+}
+
 /** Mirrors an account freeze to `TellaPolicyContract.freeze(owner, caller)`. */
 export async function invokePolicyFreeze({
   ownerAddress,
@@ -210,14 +240,12 @@ export async function invokePolicyFreeze({
   callerAddress: string;
   callerSecretCiphertext: string;
 }): Promise<{ txHash: string; outcome: unknown }> {
+  const call = buildPolicyFreezeCall(ownerAddress, callerAddress);
   return submitPolicyContractCall({
     signerAddress: callerAddress,
     secretCiphertext: callerSecretCiphertext,
-    method: "freeze",
-    args: [
-      new Address(ownerAddress).toScVal(),
-      new Address(callerAddress).toScVal(),
-    ],
+    method: call.method,
+    args: call.args,
   });
 }
 
@@ -229,11 +257,12 @@ export async function invokePolicyUnfreeze({
   ownerAddress: string;
   secretCiphertext: string;
 }): Promise<{ txHash: string; outcome: unknown }> {
+  const call = buildPolicyUnfreezeCall(ownerAddress);
   return submitPolicyContractCall({
     signerAddress: ownerAddress,
     secretCiphertext,
-    method: "unfreeze",
-    args: [new Address(ownerAddress).toScVal()],
+    method: call.method,
+    args: call.args,
   });
 }
 
