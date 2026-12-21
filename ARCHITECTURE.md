@@ -49,6 +49,7 @@ flowchart LR
    - `unfreeze(owner)` requires `owner.require_auth()` strictly — a guardian can freeze a compromised phone immediately but can never spend or unfreeze.
    - `release_hold(hold_id)` rejects with `Error::AccountFrozen` while the owner is frozen, guaranteeing a panic freeze stops queued large sends on-chain.
    - `cancel_hold(owner, hold_id)` allows `owner` to reclaim escrowed USDC even while frozen.
+   - `batch_cancel_expired_holds(owner, hold_ids)` refunds up to 10 active holds atomically, also while frozen or paused; `get_owner_holds(owner)` lists their ids. An owner can have at most 100 active holds.
 4. **Checks-Effects-Interactions:** Daily spend, hold creation, hold release, and hold cancellation persist state updates *before* invoking `token_client.transfer(...)`.
 5. **Structured Events (CAP-0067):** All state transitions emit `#[contractevent]` structs (`PolicyUpdated`, `AccountFrozenEvent`, `AccountUnfrozenEvent`, `SendExecuted`, `SendHeld`, `HoldReleased`, `HoldCancelled`).
 

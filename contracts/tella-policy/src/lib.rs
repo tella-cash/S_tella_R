@@ -16,6 +16,8 @@
 //! - Admin emergency circuit breaker (`pause` / `unpause`) with safe-exit
 //!   `cancel_hold` refunds preserved during pause, plus SEP-49 gated WASM
 //!   `upgrade`.
+//! - Per-owner index of active holds (`get_owner_holds`) and atomic batch
+//!   refunds (`batch_cancel_expired_holds`), also preserved while frozen or paused.
 //!
 //! 2026 Stellar Protocol 30 compliance notes:
 //! - `soroban-sdk` 30.0.0 targeting `wasm32v1-none` (<= 128 KB).
@@ -49,6 +51,9 @@ const DAILY_WINDOW_SECS: u64 = 86_400;
 const MAX_HOLD_DURATION_SECS: u64 = 7 * 86_400;
 const MAX_ALLOWED_RECIPIENTS: u32 = 10;
 const MAX_BATCH_RECIPIENTS: u32 = 10;
+const MAX_BATCH_CANCEL_HOLDS: u32 = 10;
+/// Bounds the `OwnerHolds` entry so it can never outgrow ledger entry limits.
+const MAX_ACTIVE_HOLDS_PER_OWNER: u32 = 100;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,6 +80,8 @@ pub enum DataKey {
     Delegate(Address, Address),
     /// Per-(owner, delegate) rolling 24h spend window (persistent storage).
     DelegateDailySpend(Address, Address),
+    /// Per-owner ids of holds still in `Holding` status (persistent storage).
+    OwnerHolds(Address),
 }
 
 #[contracttype]
@@ -167,6 +174,7 @@ pub enum Error {
     RecipientNotAllowed = 15,
     TooManyAllowedRecipients = 16,
     InvalidBatch = 17,
+    TooManyActiveHolds = 18,
 }
 
 #[contractevent]
@@ -333,6 +341,30 @@ fn set_persistent<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
     env.storage()
         .persistent()
         .extend_ttl(key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+}
+
+fn read_owner_holds(env: &Env, owner: &Address) -> Vec<u64> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::OwnerHolds(owner.clone()))
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn write_owner_holds(env: &Env, owner: &Address, holds: &Vec<u64>) {
+    let key = DataKey::OwnerHolds(owner.clone());
+    if holds.is_empty() {
+        env.storage().persistent().remove(&key);
+    } else {
+        set_persistent(env, &key, holds);
+    }
+}
+
+/// Drops `hold_id` if indexed. Holds created before the index existed are not,
+/// and must stay cancellable and releasable.
+fn remove_from_index(holds: &mut Vec<u64>, hold_id: u64) {
+    if let Some(i) = holds.first_index_of(hold_id) {
+        holds.remove(i);
+    }
 }
 
 fn default_policy() -> SpendPolicy {
@@ -653,8 +685,16 @@ impl TellaPolicyContract {
                 status: HoldStatus::Holding,
             };
 
+            // Refusing here reverts the daily-spend update above as well.
+            let mut owner_holds = read_owner_holds(&env, &owner);
+            if owner_holds.len() >= MAX_ACTIVE_HOLDS_PER_OWNER {
+                return Err(Error::TooManyActiveHolds);
+            }
+            owner_holds.push_back(hold_id);
+
             // Effects before external interaction.
             set_persistent(&env, &DataKey::Hold(hold_id), &hold);
+            write_owner_holds(&env, &owner, &owner_holds);
             let contract_address = env.current_contract_address();
             token_client.transfer(&owner, &contract_address, &amount);
 
@@ -761,7 +801,7 @@ impl TellaPolicyContract {
             return Err(Error::ExceedsSingleLimit);
         }
         let now = env.ledger().timestamp();
-        let window = Self::get_daily_spend(env.clone(), owner);
+        let window = Self::get_daily_spend(env.clone(), owner.clone());
         let current_spent = if now.saturating_sub(window.window_start) >= DAILY_WINDOW_SECS {
             0
         } else {
@@ -772,6 +812,9 @@ impl TellaPolicyContract {
             return Err(Error::ExceedsDailyLimit);
         }
         if policy.hold_threshold > 0 && amount >= policy.hold_threshold {
+            if read_owner_holds(&env, &owner).len() >= MAX_ACTIVE_HOLDS_PER_OWNER {
+                return Err(Error::TooManyActiveHolds);
+            }
             return Ok(SendResult::Held(0));
         }
         Ok(SendResult::Executed)
@@ -804,6 +847,9 @@ impl TellaPolicyContract {
         // Mark released before external token transfer.
         hold.status = HoldStatus::Released;
         set_persistent(&env, &hold_key, &hold);
+        let mut owner_holds = read_owner_holds(&env, &hold.owner);
+        remove_from_index(&mut owner_holds, hold_id);
+        write_owner_holds(&env, &hold.owner, &owner_holds);
         bump_instance(&env);
 
         let token_client = token::Client::new(&env, &token_id);
@@ -846,6 +892,9 @@ impl TellaPolicyContract {
         // Mark cancelled before refunding.
         hold.status = HoldStatus::Cancelled;
         set_persistent(&env, &hold_key, &hold);
+        let mut owner_holds = read_owner_holds(&env, &owner);
+        remove_from_index(&mut owner_holds, hold_id);
+        write_owner_holds(&env, &owner, &owner_holds);
         bump_instance(&env);
 
         let token_client = token::Client::new(&env, &token_id);
@@ -860,6 +909,74 @@ impl TellaPolicyContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    /// Cancels up to 10 of `owner`'s active holds and refunds them in one
+    /// transfer, returning the total refunded. All-or-nothing: an unknown,
+    /// foreign, settled or repeated id fails the whole call.
+    ///
+    /// Despite the name, a hold does not need to have passed `release_at`: any
+    /// hold still in `Holding` status qualifies, so an owner can pull back
+    /// pending sends during an emergency. Like `cancel_hold`, it stays callable
+    /// while frozen or paused.
+    pub fn batch_cancel_expired_holds(
+        env: Env,
+        owner: Address,
+        hold_ids: Vec<u64>,
+    ) -> Result<i128, Error> {
+        owner.require_auth();
+
+        if hold_ids.is_empty() || hold_ids.len() > MAX_BATCH_CANCEL_HOLDS {
+            return Err(Error::InvalidBatch);
+        }
+
+        let token_id = read_token(&env)?;
+        let mut owner_holds = read_owner_holds(&env, &owner);
+        let mut total: i128 = 0;
+
+        // Every hold is marked cancelled before the refund leaves the contract.
+        for hold_id in hold_ids.iter() {
+            let hold_key = DataKey::Hold(hold_id);
+            let mut hold: HeldTransfer = env
+                .storage()
+                .persistent()
+                .get(&hold_key)
+                .ok_or(Error::HoldNotFound)?;
+
+            if hold.owner != owner {
+                return Err(Error::Unauthorized);
+            }
+            if hold.status != HoldStatus::Holding {
+                return Err(Error::HoldNotActive);
+            }
+
+            hold.status = HoldStatus::Cancelled;
+            set_persistent(&env, &hold_key, &hold);
+            remove_from_index(&mut owner_holds, hold_id);
+            total = total.checked_add(hold.amount).ok_or(Error::Overflow)?;
+
+            HoldCancelled {
+                owner: owner.clone(),
+                hold_id,
+                amount: hold.amount,
+            }
+            .publish(&env);
+        }
+
+        write_owner_holds(&env, &owner, &owner_holds);
+        bump_instance(&env);
+
+        let token_client = token::Client::new(&env, &token_id);
+        let contract_address = env.current_contract_address();
+        token_client.transfer(&contract_address, &owner, &total);
+
+        Ok(total)
+    }
+
+    /// Ids of `owner`'s holds still awaiting release or cancellation, oldest
+    /// first. Holds created before this index was added are not listed.
+    pub fn get_owner_holds(env: Env, owner: Address) -> Vec<u64> {
+        read_owner_holds(&env, &owner)
     }
 
     /// Authorizes a bounded delegated signer (e.g. an AI agent or recurring bot)

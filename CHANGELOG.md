@@ -11,6 +11,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `tella-policy`: `get_owner_holds` lists an owner's active holds, and
+  `batch_cancel_expired_holds` refunds up to 10 of them atomically, even while
+  frozen or paused. Owners are now limited to 100 active holds at once.
+  Requires a contract upgrade to take effect on deployed instances.
 - A refused send now says whether the wallet is still activating or not yet
   set up, and what to do about it.
 - `/status` chat command: network, linked Telegram username, truncated
