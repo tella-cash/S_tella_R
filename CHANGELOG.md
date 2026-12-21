@@ -20,6 +20,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `tella-policy` accepts up to 3 guardians (`set_guardians`). Any one can
+  freeze; two can propose recovery to a new address, executable after 48 hours
+  and cancellable by the owner until then. Recovery moves contract state and
+  control of escrowed holds, not the Stellar account's signing keys.
 - `tella-policy` beneficiary allowlist (max 25 per owner) with an optional
   `strict_allowlist` mode: sends to anyone else are timelocked, and batch and
   delegated sends to them are refused. While strict mode is on, adding a
