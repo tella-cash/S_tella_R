@@ -54,6 +54,43 @@ flowchart LR
 
 ---
 
+## 2b. Protocol 30 Muxed Deposit Router (`contracts/tella-deposit-router`)
+
+`TellaDepositRouter` enables zero-reserve deterministic USDC deposit addresses (`W...`) for every Telegram and WhatsApp user backed by a single Soroban contract.
+
+- **Live Testnet Contract:** `CCNCWOFBLTFJALKCOLFWH2QHHQL7XH7FOVXQ7HGDWCE4L7WKZRUN3ATO` (Protocol 30)
+
+### Storage Tiers & TTL Policy
+| Tier | Key | Contents | Why This Tier |
+|------|-----|----------|---------------|
+| `instance()` | `DataKey::Admin` | Admin `Address` | Global config pinned atomically in `__constructor` |
+| `instance()` | `DataKey::Token` | USDC SAC `Address` | Fixed at deploy so deposits only settle in Circle USDC |
+| `instance()` | `DataKey::Paused` | `bool` | Emergency circuit-breaker flag |
+| `instance()` | `DataKey::TotalVolume` | `i128` | Aggregate USDC routed + credited through the router |
+| `instance()` | `DataKey::PolicyContract` | `Option<Address>` | Optional `tella-policy` link for `is_frozen` checks on claims |
+| `persistent()` | `DataKey::Route(u64)` | `Address` | Fine-grained `muxed_id` → active recipient wallet mapping |
+| `persistent()` | `DataKey::VirtualBalance(u64)` | `i128` | Zero-reserve escrowed sub-balance for unactivated `muxed_id`s |
+
+### Structured Events (CAP-0067)
+| Event | Indexed Topics | Data Fields | Emitted By |
+|-------|----------------|-------------|------------|
+| `RouteRegistered` | `muxed_id` | `recipient` | `register_route`, `rotate_route`, `batch_register_routes` |
+| `RouteCleared` | `muxed_id` | *(none)* | `clear_route` |
+| `MuxedDepositRouted` | `muxed_id`, `from` | `recipient`, `amount` | `deposit` (when route exists) |
+| `MuxedDepositCredited` | `muxed_id`, `from` | `amount`, `new_balance` | `deposit` (when route is unset) |
+| `MuxedBalanceClaimed` | `muxed_id`, `recipient` | `amount` | `claim` |
+| `RouterPausedEvent` | `admin` | *(none)* | `pause` |
+| `RouterUnpausedEvent` | `admin` | *(none)* | `unpause` |
+
+### CAP-0084 `W...` StrKey Layout (`lib/wallet/muxed-deposit.ts`)
+- **Version byte:** `22 << 3` (`0xb0`) → Base32 prefix `W`
+- **Payload (40 bytes):** 32-byte contract ID (`C...`) || 8-byte big-endian unsigned `u64` `muxed_id`
+- **Checksum (2 bytes):** little-endian CRC16-XMODEM over version byte + payload
+- **Encoding:** unpadded uppercase RFC 4648 Base32 (exactly **69 characters**)
+- **Deposit flow:** `deriveMuxedId(userIdentifier)` → `encodeMuxedContractAddress(routerContractId, muxedId)` → sender transfers USDC to `W...` → router either forwards immediately (`MuxedDepositRouted`) if `Route(muxed_id)` is registered, or credits `VirtualBalance(muxed_id)` (`MuxedDepositCredited`) until claimed.
+
+---
+
 ## 3. Off-Chain Concurrency & Failure-Mode Discipline
 
 - **Idempotency before broadcast:** Signed Stellar XDR envelopes are persisted to `tella_transactions` before `submitTransaction` so a crash mid-flight retries the exact sequence-numbered envelope instead of double-sending.
