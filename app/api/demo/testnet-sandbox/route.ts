@@ -14,6 +14,7 @@ import {
 } from "@stellar/stellar-sdk";
 import testnetManifest from "@/.deployments/testnet.json";
 import { buildUserMuxedDeposit } from "@/lib/wallet/muxed-deposit";
+import { verifyRouter } from "@/lib/wallet/router-verify";
 
 export const dynamic = "force-dynamic";
 
@@ -79,6 +80,10 @@ interface TestnetManifestShape {
  * 3. When `provisionDemoAccount: true` is passed (Seedless Passkey mode),
  *    creates an ephemeral Testnet account and funds it live via Stellar
  *    Friendbot — returning a verifiable Testnet tx hash & Stellar Expert link.
+ *
+ * `action: "verify_router"` is the one mode that accepts `network: "PUBLIC"`:
+ * a read-only check of the deployed router on either network. Every other
+ * action is Testnet-only and refuses a Mainnet request.
  */
 function stroopsToUsdc(stroops: bigint): number {
   return Number(stroops) / 10_000_000;
@@ -121,6 +126,7 @@ export async function POST(request: Request) {
 
     const body = (await request.json().catch(() => ({}))) as {
       action?: string;
+      network?: string;
       address?: string;
       amountUsdc?: number;
       handle?: string;
@@ -128,6 +134,24 @@ export async function POST(request: Request) {
       passkeyCredentialId?: string;
       provisionDemoAccount?: boolean;
     };
+
+    const network = body.network ?? "TESTNET";
+    if (network !== "TESTNET" && network !== "PUBLIC") {
+      return NextResponse.json(
+        { ok: false, error: 'network must be "TESTNET" or "PUBLIC"' },
+        { status: 400 },
+      );
+    }
+    if (body.action === "verify_router") {
+      const result = await verifyRouter(network);
+      return NextResponse.json(result.body, { status: result.status });
+    }
+    if (network === "PUBLIC") {
+      return NextResponse.json(
+        { ok: false, error: "Mainnet is read-only here: use action verify_router." },
+        { status: 400 },
+      );
+    }
 
     const manifest = testnetManifest as TestnetManifestShape & {
       depositRouterDeployTxHash?: string;
