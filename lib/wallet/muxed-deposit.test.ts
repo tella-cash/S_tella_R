@@ -67,4 +67,33 @@ const SAMPLE_CONTRACT =
   assert.equal(isValidMuxedContractAddress(desc.muxedAddress), true);
 }
 
+// 6. RFC 4648 Base32 negative test vectors (must return false, never throw)
+{
+  const valid = encodeMuxedContractAddress(SAMPLE_CONTRACT, BigInt(99));
+  const negativeCases: Array<[string, string]> = [
+    ["empty string", ""],
+    ["whitespace only", "   "],
+    ["lowercase valid address", valid.toLowerCase()],
+    ["mixed-case valid address", valid.slice(0, 10) + valid.slice(10).toLowerCase()],
+    ["truncated 68-char address", valid.slice(0, 68)],
+    ["overlong 70-char address", `${valid}A`],
+    ["classic G... Ed25519 address", "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6"],
+    ["contract C... address", SAMPLE_CONTRACT],
+    ["muxed account M... prefix", `M${valid.slice(1)}`],
+    ["base32 padding '=' suffix", `${valid.slice(0, 68)}=`],
+    ["invalid base32 digits (0/1/8/9)", `${valid.slice(0, 65)}0189`],
+    ["non-zero trailing base32 padding bits", `${valid.slice(0, 68)}B`],
+  ];
+
+  for (const [label, input] of negativeCases) {
+    let result: boolean;
+    try {
+      result = isValidMuxedContractAddress(input);
+    } catch (err) {
+      throw new Error(`isValidMuxedContractAddress threw on ${label}: ${String(err)}`);
+    }
+    assert.equal(result, false, `expected false for ${label}`);
+  }
+}
+
 console.log("[test] muxed-deposit CAP-0084 checks passed");
