@@ -9,6 +9,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- With `STELLAR_USE_POLICY_CONTRACT=true`, a send that `tella-policy` escrows
+  is now recorded as a held send (with its on-chain hold id) instead of being
+  reported as sent. It is released with `release_hold`, and "cancel" and
+  "freeze" refund it with `cancel_hold`. Needs `migrations/0029`.
+- Contract calls that were refused, or never submitted, are reported as failed
+  rather than "outcome unknown".
+
 ### Added
 
 - A refused send now says whether the wallet is still activating or not yet

@@ -233,6 +233,9 @@ export interface HeldSend {
    *  hold is recorded on its tella_transactions row instead (see
    *  lib/transactions/repository.ts's completeStellarSend). */
   circle_transaction_id: string | null;
+  /** tella-policy hold id when the funds sit in on-chain escrow
+   *  (migrations/0029). Null or absent for an off-chain hold. */
+  onchain_hold_id?: string | number | null;
   created_at: string;
 }
 

@@ -8,11 +8,14 @@ import { buildSignedPayment, submitSignedPayment } from "@/lib/wallet/stellar";
 import {
   getPolicyContractId,
   invokePolicySendOrHold,
+  parseSendOrHoldOutcome,
+  PolicyContractRejectedError,
+  readOnChainHoldReleaseAt,
 } from "@/lib/wallet/policy-contract";
 import { TransactionFailedError } from "@stellar/stellar-sdk";
 import { gateSpend } from "@/lib/users/wallet-gate";
 import { checkSendLimits, formatLimitFailure, type LimitFailure } from "./limits";
-import { tierFor } from "./tiers";
+import { HOLD_HOURS, tierFor } from "./tiers";
 import { createHeldSend } from "@/lib/held_sends/repository";
 import { raiseAlert } from "@/lib/observability/alerts";
 import {
@@ -57,6 +60,8 @@ export type ExecuteSendResult =
       releaseAt: string;
       amount: string;
       recipientLabel: string;
+      /** Set when tella-policy escrowed the funds: the timelock is on-chain. */
+      onchain?: boolean;
     };
 
 /**
@@ -236,6 +241,48 @@ export async function executePendingSend({
     };
   }
 
+  if (transfer.reason === "held_onchain") {
+    // The funds left the wallet into the contract's escrow. Recorded as a held
+    // send, so it is listed, cancellable and released like any other hold. The
+    // reservation goes, because the held row now counts against the limits.
+    try {
+      const held = await createHeldSend({
+        userId: user.id,
+        payload: p,
+        onchain: { holdId: transfer.holdId, releaseAt: transfer.releaseAt },
+      });
+      await releaseReservedSend(reservation.transactionId);
+      await deletePendingSend(claimed.id);
+      return {
+        ok: false,
+        reason: "held",
+        heldSendId: held.id,
+        releaseAt: held.release_at,
+        amount: p.amount,
+        recipientLabel: recipientLabelFor(p),
+        onchain: true,
+      };
+    } catch (err) {
+      // Money is in escrow and we failed to write it down. Keep the pending
+      // row and the reservation as evidence, and get a person involved.
+      console.error("[send] recording on-chain hold failed", {
+        userId: user.id,
+        sendId: claimed.id,
+        holdId: transfer.holdId,
+        txHash: transfer.txHash,
+        err,
+      });
+      raiseAlert({
+        kind: "transfer_unknown",
+        message: `On-chain hold ${transfer.holdId} was created but could not be recorded. Send ${claimed.id}.`,
+        context: { sendId: claimed.id, holdId: transfer.holdId, txHash: transfer.txHash },
+        force: true,
+      });
+      await markPendingSendOutcome(claimed.id, "unknown");
+      return { ok: false, reason: "transfer_unknown" };
+    }
+  }
+
   if (transfer.reason === "unknown") {
     // Row is deliberately NOT deleted — it's the record of a transfer
     // whose fate we don't know, and the index in migration 0008 exists
@@ -268,7 +315,47 @@ export function recipientLabelFor(p: SendPayload): string {
 
 export type TransferOutcome =
   | { ok: true; transactionId: string }
-  | { ok: false; reason: "failed" | "unknown" };
+  | { ok: false; reason: "failed" | "unknown" }
+  /** tella-policy escrowed the amount; nothing has reached the recipient. */
+  | {
+      ok: false;
+      reason: "held_onchain";
+      /** u64 as a decimal string, so it survives JSON and Postgres bigint. */
+      holdId: string;
+      releaseAt: string;
+      txHash: string;
+    };
+
+/**
+ * True when sends go through the on-chain tella-policy contract: the operator
+ * opted in AND a contract ID exists for this network. Otherwise the classic
+ * payment path is used.
+ */
+function usePolicyContract(): boolean {
+  if (process.env.STELLAR_USE_POLICY_CONTRACT !== "true") return false;
+  try {
+    return getPolicyContractId() !== null;
+  } catch (err) {
+    // A malformed contract ID is found before anything is submitted.
+    throw new PolicyContractRejectedError("Invalid tella-policy contract ID", {
+      cause: err,
+    });
+  }
+}
+
+/** The side effects of performTransfer, replaceable in tests. */
+const transferDeps = {
+  usePolicyContract,
+  invokePolicySendOrHold,
+  readOnChainHoldReleaseAt,
+  buildSignedPayment,
+  submitSignedPayment,
+  attachStellarTxXdr,
+  completeStellarSend,
+  raiseAlert,
+};
+
+export type TransferDeps = typeof transferDeps;
 
 /**
  * Hand one transfer to Stellar and classify what came back.
@@ -300,29 +387,43 @@ export async function performTransfer({
   /** The tella_transactions row reserveSend already created for this send. */
   transactionRowId: string;
   payload: SendPayload;
-}): Promise<TransferOutcome> {
+}, deps: TransferDeps = transferDeps): Promise<TransferOutcome> {
   try {
-    // When STELLAR_USE_POLICY_CONTRACT=true and a deployed tella-policy
-    // contract ID is present in env or .deployments/<network>.json, route
-    // execution through the on-chain Soroban spend-policy & timelock contract.
-    if (
-      process.env.STELLAR_USE_POLICY_CONTRACT === "true" &&
-      getPolicyContractId()
-    ) {
-      const result = await invokePolicySendOrHold({
+    if (deps.usePolicyContract()) {
+      const result = await deps.invokePolicySendOrHold({
         ownerAddress: fromAddress,
         secretCiphertext,
         toAddress: payload.recipientAddress,
         amountUsdc: payload.amount,
       });
-      await completeStellarSend(transactionRowId, {
+      const sendResult = parseSendOrHoldOutcome(result.outcome);
+
+      if (sendResult.kind === "held") {
+        // The hold exists whether or not this read succeeds, so a failed read
+        // falls back to the default delay. An early release attempt is simply
+        // refused by the contract and retried.
+        const releaseAt = await deps
+          .readOnChainHoldReleaseAt(fromAddress, sendResult.holdId)
+          .catch(() => null);
+        return {
+          ok: false,
+          reason: "held_onchain",
+          holdId: sendResult.holdId.toString(),
+          releaseAt:
+            releaseAt ??
+            new Date(Date.now() + HOLD_HOURS * 60 * 60 * 1000).toISOString(),
+          txHash: result.txHash,
+        };
+      }
+
+      await deps.completeStellarSend(transactionRowId, {
         txHash: result.txHash,
         operationId: result.txHash,
       });
       return { ok: true, transactionId: result.txHash };
     }
 
-    const xdr = await buildSignedPayment({
+    const xdr = await deps.buildSignedPayment({
       fromAddress,
       secretCiphertext,
       toAddress: payload.recipientAddress,
@@ -333,10 +434,10 @@ export async function performTransfer({
     // this is what lets a crash between building and submitting retry with
     // the identical signed envelope instead of rebuilding one against a
     // sequence number that may have already advanced.
-    await attachStellarTxXdr(transactionRowId, xdr);
+    await deps.attachStellarTxXdr(transactionRowId, xdr);
 
-    const result = await submitSignedPayment(xdr);
-    await completeStellarSend(transactionRowId, {
+    const result = await deps.submitSignedPayment(xdr);
+    await deps.completeStellarSend(transactionRowId, {
       txHash: result.txHash,
       operationId: result.operationId,
     });
@@ -347,7 +448,7 @@ export async function performTransfer({
 
     if (ambiguous) {
       // Needs a person: only Horizon/stellar.expert can say whether this landed.
-      raiseAlert({
+      deps.raiseAlert({
         kind: "transfer_unknown",
         message: `A transfer's outcome is unknown and needs reconciling against Horizon. Send ${sendId}.`,
         context: { sendId, amount: payload.amount },
@@ -368,13 +469,19 @@ export async function performTransfer({
  * evaluated and rejected, for a reason core can name (`op_underfunded`,
  * `tx_bad_seq`, ...). That's a definite rejection — nothing is left in doubt.
  *
+ * A `PolicyContractRejectedError` is the Soroban equivalent: the contract call
+ * was never submitted, was refused, or was applied and failed.
+ *
  * Everything else — Horizon's own 5xx, a 429, a timeout, a dropped
  * connection — means no verdict ever arrived. The transaction may still have
  * reached stellar-core and applied to a ledger; the caller just never heard
  * back, so it must not be reported as a failure.
  */
 export function isAmbiguousFailure(err: unknown): boolean {
-  return !(err instanceof TransactionFailedError);
+  return !(
+    err instanceof TransactionFailedError ||
+    err instanceof PolicyContractRejectedError
+  );
 }
 
 /**
@@ -418,7 +525,9 @@ export function formatSendResultForChat(result: ExecuteSendResult): string {
         return [
           `⏳ Queued ${result.amount} USDC to ${result.recipientLabel}.`,
           "",
-          `Sends this size wait 24 hours before they go out, so you've got time to stop it if this wasn't you.`,
+          result.onchain
+            ? `Your on-chain spend policy holds this one until ${new Date(result.releaseAt).toUTCString()}, so you've got time to stop it if this wasn't you.`
+            : `Sends this size wait 24 hours before they go out, so you've got time to stop it if this wasn't you.`,
           "",
           'Reply *cancel send* any time before then and nothing moves.',
         ].join("\n");

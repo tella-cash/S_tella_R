@@ -1,6 +1,12 @@
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import type { HeldSend, HeldSendState, SendPayload } from "@/lib/supabase/types";
 import { HOLD_HOURS } from "@/lib/sends/tiers";
+import { findUserById } from "@/lib/users/repository";
+import { raiseAlert } from "@/lib/observability/alerts";
+import {
+  invokePolicyCancelHold,
+  PolicyContractRejectedError,
+} from "@/lib/wallet/policy-contract";
 
 /**
  * Held sends: authorized, embargoed, executed later.
@@ -13,16 +19,27 @@ import { HOLD_HOURS } from "@/lib/sends/tiers";
 export async function createHeldSend({
   userId,
   payload,
+  onchain,
 }: {
   userId: string;
   payload: SendPayload;
+  /** Present when tella-policy already holds the funds in escrow. */
+  onchain?: { holdId: string; releaseAt: string };
 }): Promise<HeldSend> {
   const supabase = getSupabaseAdmin();
-  const releaseAt = new Date(Date.now() + HOLD_HOURS * 60 * 60 * 1000).toISOString();
+  const releaseAt =
+    onchain?.releaseAt ??
+    new Date(Date.now() + HOLD_HOURS * 60 * 60 * 1000).toISOString();
 
   const { data, error } = await supabase
     .from("tella_held_send")
-    .insert({ user_id: userId, payload, release_at: releaseAt })
+    .insert({
+      user_id: userId,
+      payload,
+      release_at: releaseAt,
+      // Omitted for off-chain holds, which therefore do not need 0029.
+      ...(onchain ? { onchain_hold_id: onchain.holdId } : {}),
+    })
     .select()
     .single();
 
@@ -126,6 +143,78 @@ export async function markHeldSendOutcome({
 }
 
 /**
+ * Turn a claimed off-chain hold into an on-chain one: the release job sent it
+ * and tella-policy escrowed it again under the owner's on-chain policy.
+ */
+export async function moveHoldOnchain(
+  id: string,
+  { holdId, releaseAt }: { holdId: string; releaseAt: string },
+): Promise<void> {
+  const supabase = getSupabaseAdmin();
+  const { error } = await supabase
+    .from("tella_held_send")
+    .update({ state: "holding", onchain_hold_id: holdId, release_at: releaseAt })
+    .eq("id", id);
+
+  if (error) throw new Error(`moveHoldOnchain failed: ${error.message}`);
+}
+
+/**
+ * Cancel a hold whose funds are in contract escrow: the database row is only
+ * marked cancelled once `cancel_hold` has actually refunded the owner.
+ *
+ * The row is claimed first so the release job cannot work on it meanwhile.
+ * A definite rejection puts it back to 'holding'; a lost response leaves it
+ * 'unknown' for a person to reconcile. Both throw, because telling the user it
+ * was cancelled would be untrue.
+ */
+async function cancelEscrowedHold(
+  id: string,
+  cancelledBy: string,
+): Promise<boolean> {
+  const claimed = await claimHeldSend(id);
+  if (!claimed) return false;
+
+  try {
+    const user = await findUserById(claimed.user_id);
+    if (!user?.wallet_address || !user.stellar_secret_ciphertext) {
+      throw new PolicyContractRejectedError("Owner wallet is unavailable");
+    }
+    await invokePolicyCancelHold({
+      ownerAddress: user.wallet_address,
+      secretCiphertext: user.stellar_secret_ciphertext,
+      holdId: BigInt(claimed.onchain_hold_id!),
+    });
+  } catch (err) {
+    const definite = err instanceof PolicyContractRejectedError;
+    await markHeldSendOutcome({ id, state: definite ? "holding" : "unknown" });
+    if (!definite) {
+      raiseAlert({
+        kind: "transfer_unknown",
+        message: `Cancelling on-chain hold ${claimed.onchain_hold_id} has an unknown outcome. Held send ${id}.`,
+        context: { heldSendId: id },
+      });
+    }
+    throw err;
+  }
+
+  const supabase = getSupabaseAdmin();
+  const { error } = await supabase
+    .from("tella_held_send")
+    .update({
+      state: "cancelled",
+      cancelled_at: new Date().toISOString(),
+      cancelled_by: cancelledBy,
+    })
+    .eq("id", id);
+  if (error) {
+    // Already refunded on-chain: report success, keep the trace.
+    console.error("[held-send] marking refunded hold failed", { id, error: error.message });
+  }
+  return true;
+}
+
+/**
  * Cancel one hold, atomically and only while it is still holding.
  *
  * Conditional on state so a cancellation racing the release job cannot undo a
@@ -140,6 +229,16 @@ export async function cancelHeldSend({
   cancelledBy: string;
 }): Promise<boolean> {
   const supabase = getSupabaseAdmin();
+
+  const { data: row, error: readError } = await supabase
+    .from("tella_held_send")
+    .select("*")
+    .eq("id", id)
+    .maybeSingle();
+  if (readError) throw new Error(`cancelHeldSend failed: ${readError.message}`);
+  if ((row as HeldSend | null)?.onchain_hold_id != null) {
+    return cancelEscrowedHold(id, cancelledBy);
+  }
 
   const { data, error } = await supabase
     .from("tella_held_send")
@@ -172,19 +271,44 @@ export async function cancelAllHeldSends({
 }): Promise<number> {
   const supabase = getSupabaseAdmin();
 
-  const { data, error } = await supabase
-    .from("tella_held_send")
-    .update({
-      state: "cancelled",
-      cancelled_at: new Date().toISOString(),
-      cancelled_by: cancelledBy,
-    })
-    .eq("user_id", userId)
-    .eq("state", "holding")
-    .select("id");
+  const holding = await listHoldingForUser(userId);
+  const offchain = holding.filter((h) => h.onchain_hold_id == null);
+  const escrowed = holding.filter((h) => h.onchain_hold_id != null);
+  let cancelled = 0;
 
-  if (error) throw new Error(`cancelAllHeldSends failed: ${error.message}`);
-  return (data ?? []).length;
+  // Off-chain holds first, in one statement: they are the common case and must
+  // not wait on, or be skipped by, a slow or failing RPC.
+  if (offchain.length > 0) {
+    const { data, error } = await supabase
+      .from("tella_held_send")
+      .update({
+        state: "cancelled",
+        cancelled_at: new Date().toISOString(),
+        cancelled_by: cancelledBy,
+      })
+      .in("id", offchain.map((h) => h.id))
+      .eq("state", "holding")
+      .select("id");
+
+    if (error) throw new Error(`cancelAllHeldSends failed: ${error.message}`);
+    cancelled += (data ?? []).length;
+  }
+
+  // Sequential: they share one signing account and therefore its sequence.
+  let failed = 0;
+  for (const hold of escrowed) {
+    try {
+      if (await cancelEscrowedHold(hold.id, cancelledBy)) cancelled++;
+    } catch (err) {
+      failed++;
+      console.error("[held-send] on-chain cancel failed", { heldSendId: hold.id, err });
+    }
+  }
+  if (failed > 0) {
+    throw new Error(`cancelAllHeldSends: ${failed} on-chain hold(s) not cancelled`);
+  }
+
+  return cancelled;
 }
 
 /**
@@ -219,11 +343,23 @@ export async function sumHeldUsdc(
   userId: string,
   excludeId?: string,
 ): Promise<number> {
+  return (await summarizeHeldUsdc(userId, excludeId)).total;
+}
+
+/**
+ * sumHeldUsdc plus the part of it already escrowed on-chain. Escrowed money
+ * counts against the daily cap but has left the wallet, so it must not be
+ * subtracted from the balance a second time.
+ */
+export async function summarizeHeldUsdc(
+  userId: string,
+  excludeId?: string,
+): Promise<{ total: number; escrowed: number }> {
   const supabase = getSupabaseAdmin();
 
   let query = supabase
     .from("tella_held_send")
-    .select("payload")
+    .select("*")
     .eq("user_id", userId)
     .in("state", ["holding", "executing"]);
 
@@ -233,8 +369,22 @@ export async function sumHeldUsdc(
 
   if (error) throw new Error(`sumHeldUsdc failed: ${error.message}`);
 
-  return ((data ?? []) as { payload: SendPayload }[]).reduce((sum, row) => {
+  return tallyHeld((data ?? []) as HeldAmountRow[]);
+}
+
+type HeldAmountRow = Pick<HeldSend, "payload" | "onchain_hold_id">;
+
+export function tallyHeld(rows: HeldAmountRow[]): {
+  total: number;
+  escrowed: number;
+} {
+  let total = 0;
+  let escrowed = 0;
+  for (const row of rows) {
     const n = Number.parseFloat(row.payload?.amount ?? "0");
-    return sum + (Number.isFinite(n) ? n : 0);
-  }, 0);
+    if (!Number.isFinite(n)) continue;
+    total += n;
+    if (row.onchain_hold_id != null) escrowed += n;
+  }
+  return { total, escrowed };
 }
