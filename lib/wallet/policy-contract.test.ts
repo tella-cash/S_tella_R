@@ -19,6 +19,7 @@ import {
   invokePolicyAddBeneficiary,
   invokePolicyRemoveBeneficiary,
   invokePolicySetStrictAllowlist,
+  isHoldNotActive,
   parseSendOrHoldOutcome,
   readOnChainIsBeneficiary,
   PolicyContractRejectedError,
@@ -252,6 +253,13 @@ CHECKS.push(
     },
   ],
   ["refuses an unknown result shape", () => throws(() => parseSendOrHoldOutcome("Executed"))],
+  [
+    "recognises an already settled hold",
+    () =>
+      isHoldNotActive(new PolicyContractRejectedError("HostError: Error(Contract, #9)")) &&
+      !isHoldNotActive(new PolicyContractRejectedError("HostError: Error(Contract, #10)")) &&
+      !isHoldNotActive(new Error("Error(Contract, #9)")),
+  ],
 );
 
 async function main() {

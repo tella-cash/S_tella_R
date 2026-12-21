@@ -11,7 +11,10 @@ import {
   performTransfer,
   recipientLabelFor,
 } from "@/lib/sends/execute";
-import { invokePolicyReleaseHold } from "@/lib/wallet/policy-contract";
+import {
+  invokePolicyReleaseHold,
+  isHoldNotActive,
+} from "@/lib/wallet/policy-contract";
 import { checkSendLimits, formatLimitFailure } from "@/lib/sends/limits";
 import { gateSpend } from "@/lib/users/wallet-gate";
 import { findUserById } from "@/lib/users/repository";
@@ -307,7 +310,8 @@ async function releaseOne(hold: HeldSend): Promise<ReleaseOutcome> {
  *
  * A definite refusal (still locked, frozen, paused) puts the row back to
  * 'holding' for a later run: the funds are still in escrow, and marking it
- * failed would strand them. A lost response is 'unknown', as elsewhere.
+ * failed would strand them. A lost response, or a hold already settled on-chain,
+ * is 'unknown', as elsewhere.
  */
 async function releaseEscrowed(
   hold: HeldSend,
@@ -332,14 +336,15 @@ async function releaseEscrowed(
       heldSendId: claimed.id,
       err,
     });
-    if (!isAmbiguousFailure(err)) {
+    // A hold already settled on-chain must not be retried forever.
+    if (!isAmbiguousFailure(err) && !isHoldNotActive(err)) {
       await markHeldSendOutcome({ id: claimed.id, state: "holding" });
       return "failed";
     }
     await markHeldSendOutcome({ id: claimed.id, state: "unknown" });
     raiseAlert({
       kind: "transfer_unknown",
-      message: `Release of on-chain hold ${claimed.onchain_hold_id} has an unknown outcome. Held send ${claimed.id}.`,
+      message: `On-chain hold ${claimed.onchain_hold_id} needs reconciling after a failed release. Held send ${claimed.id}.`,
       context: { sendId: claimed.id },
     });
     await tell(user, [

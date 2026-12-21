@@ -108,6 +108,18 @@ export class PolicyContractRejectedError extends Error {
   }
 }
 
+/**
+ * The contract refused because the hold is already released or cancelled
+ * (`Error::HoldNotActive`). Retrying cannot succeed; a person has to check
+ * which of the two happened.
+ */
+export function isHoldNotActive(err: unknown): boolean {
+  return (
+    err instanceof PolicyContractRejectedError &&
+    /Error\(Contract, #9\)/.test(err.message)
+  );
+}
+
 /** The RPC calls a policy invocation needs, so tests can substitute them. */
 export type PolicyRpc = Pick<
   rpc.Server,

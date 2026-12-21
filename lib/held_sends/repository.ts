@@ -5,6 +5,7 @@ import { findUserById } from "@/lib/users/repository";
 import { raiseAlert } from "@/lib/observability/alerts";
 import {
   invokePolicyCancelHold,
+  isHoldNotActive,
   PolicyContractRejectedError,
 } from "@/lib/wallet/policy-contract";
 
@@ -164,8 +165,8 @@ export async function moveHoldOnchain(
  * marked cancelled once `cancel_hold` has actually refunded the owner.
  *
  * The row is claimed first so the release job cannot work on it meanwhile.
- * A definite rejection puts it back to 'holding'; a lost response leaves it
- * 'unknown' for a person to reconcile. Both throw, because telling the user it
+ * A definite rejection puts it back to 'holding'; a lost response, or a hold
+ * already settled on-chain, leaves it 'unknown' for a person to reconcile. Both throw, because telling the user it
  * was cancelled would be untrue.
  */
 async function cancelEscrowedHold(
@@ -186,12 +187,14 @@ async function cancelEscrowedHold(
       holdId: BigInt(claimed.onchain_hold_id!),
     });
   } catch (err) {
-    const definite = err instanceof PolicyContractRejectedError;
+    // Still in escrow only if refused for a reason other than "already settled".
+    const definite =
+      err instanceof PolicyContractRejectedError && !isHoldNotActive(err);
     await markHeldSendOutcome({ id, state: definite ? "holding" : "unknown" });
     if (!definite) {
       raiseAlert({
         kind: "transfer_unknown",
-        message: `Cancelling on-chain hold ${claimed.onchain_hold_id} has an unknown outcome. Held send ${id}.`,
+        message: `On-chain hold ${claimed.onchain_hold_id} needs reconciling after a failed cancel. Held send ${id}.`,
         context: { heldSendId: id },
       });
     }
