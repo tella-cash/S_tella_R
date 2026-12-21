@@ -10,11 +10,17 @@ import {
   rpc,
   scValToNative,
   xdr,
+  type Operation,
+  type Transaction,
 } from "@stellar/stellar-sdk";
 import { randomBytes } from "node:crypto";
 import {
   getPolicyContractId,
+  invokePolicyAddBeneficiary,
+  invokePolicyRemoveBeneficiary,
+  invokePolicySetStrictAllowlist,
   parseSendOrHoldOutcome,
+  readOnChainIsBeneficiary,
   PolicyContractRejectedError,
   submitPolicyContractCall,
   usdcToStroops,
@@ -169,6 +175,63 @@ const SUBMIT_CASES: Array<[string, Parameters<typeof submitWith>[0], string]> = 
   ["NOT_FOUND after polling is ambiguous", { pollTransaction: () => ({ status: rpc.Api.GetTransactionStatus.NOT_FOUND }) }, "unknown"],
 ];
 
+type Invocation = { method: string; args: unknown[] };
+
+/** The contract function and decoded arguments of a built transaction. */
+function invocationOf(tx: unknown): Invocation {
+  const op = (tx as Transaction).operations[0] as Operation.InvokeHostFunction;
+  if (op.func.type !== "hostFunctionTypeInvokeContract") {
+    throw new Error(`Not a contract invocation: ${op.func.type}`);
+  }
+  const call = op.func.invokeContract;
+  return {
+    method: String(call.functionName),
+    args: call.args.map((arg) => scValToNative(arg)),
+  };
+}
+
+/** Run each beneficiary helper against a fake RPC and compare what it sent. */
+async function beneficiaryCases(): Promise<Array<[string, boolean]>> {
+  const owner = Keypair.random();
+  const beneficiary = Keypair.random().publicKey();
+  const secretCiphertext = encryptSecretKey(owner.secret());
+  const ownerAddress = owner.publicKey();
+  let sent: Invocation | null = null;
+  const server = {
+    getAccount: async () => new Account(ownerAddress, "1"),
+    prepareTransaction: async (tx: unknown) => {
+      sent = invocationOf(tx);
+      return tx;
+    },
+    sendTransaction: async () => ({ status: "PENDING", hash: "abc" }),
+    pollTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS }),
+    simulateTransaction: async (tx: unknown) => {
+      sent = invocationOf(tx);
+      return { transactionData: {}, result: { retval: nativeToScVal(true) } };
+    },
+  } as unknown as PolicyRpc & Pick<rpc.Server, "simulateTransaction">;
+
+  const matches = (method: string, args: unknown[]) =>
+    JSON.stringify(sent) === JSON.stringify({ method, args });
+  const common = { ownerAddress, secretCiphertext, server };
+
+  await invokePolicyAddBeneficiary({ ...common, beneficiaryAddress: beneficiary });
+  const added = matches("add_beneficiary", [ownerAddress, beneficiary]);
+  await invokePolicyRemoveBeneficiary({ ...common, beneficiaryAddress: beneficiary });
+  const removed = matches("remove_beneficiary", [ownerAddress, beneficiary]);
+  await invokePolicySetStrictAllowlist({ ...common, enabled: true });
+  const strict = matches("set_strict_allowlist", [ownerAddress, true]);
+  const read = await readOnChainIsBeneficiary(ownerAddress, beneficiary, server);
+  const queried = matches("is_beneficiary", [ownerAddress, beneficiary]);
+
+  return [
+    ["add_beneficiary passes owner and beneficiary", added],
+    ["remove_beneficiary passes owner and beneficiary", removed],
+    ["set_strict_allowlist passes owner and a bool", strict],
+    ["is_beneficiary is simulated and decoded", queried && read === true],
+  ];
+}
+
 /** The ScVal shape a Soroban tuple enum variant is returned as. */
 function enumVal(tag: string, ...values: xdr.ScVal[]): unknown {
   return scValToNative(xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(tag), ...values]));
@@ -214,6 +277,11 @@ async function main() {
     const actual = await submitWith(behaviour);
     if (actual === expected) passed++;
     else failures.push(`  ✗ ${name}: got ${actual}, expected ${expected}`);
+  }
+
+  for (const [name, ok] of await beneficiaryCases()) {
+    if (ok) passed++;
+    else failures.push(`  ✗ ${name}`);
   }
 
   const total = passed + failures.length;

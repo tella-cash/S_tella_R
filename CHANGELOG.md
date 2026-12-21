@@ -20,6 +20,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `tella-policy` beneficiary allowlist (max 25 per owner) with an optional
+  `strict_allowlist` mode: sends to anyone else are timelocked, and batch and
+  delegated sends to them are refused. While strict mode is on, adding a
+  beneficiary or disabling the mode takes effect after at least 24 hours.
+  Requires a contract upgrade to take effect on a deployed instance.
 - A refused send now says whether the wallet is still activating or not yet
   set up, and what to do about it.
 - `/status` chat command: network, linked Telegram username, truncated

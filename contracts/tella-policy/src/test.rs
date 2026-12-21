@@ -51,6 +51,125 @@ fn setup_env() -> (
 }
 
 #[test]
+fn beneficiary_list_is_bounded_and_idempotent() {
+    let (env, _, owner, recipient, _, _, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+
+    assert!(!client.is_beneficiary(&owner, &recipient));
+    client.add_beneficiary(&owner, &recipient);
+    client.add_beneficiary(&owner, &recipient);
+    assert_eq!(env.auths()[0].0, owner);
+    assert!(client.is_beneficiary(&owner, &recipient));
+    assert_eq!(client.get_beneficiaries(&owner).len(), 1);
+
+    for _ in 1..25 {
+        client.add_beneficiary(&owner, &Address::generate(&env));
+    }
+    assert_eq!(
+        client.try_add_beneficiary(&owner, &Address::generate(&env)),
+        Err(Ok(Error::TooManyBeneficiaries))
+    );
+
+    client.remove_beneficiary(&owner, &recipient);
+    client.remove_beneficiary(&owner, &recipient);
+    assert_eq!(env.auths()[0].0, owner);
+    assert!(!client.is_beneficiary(&owner, &recipient));
+    assert_eq!(client.get_beneficiaries(&owner).len(), 24);
+}
+
+#[test]
+fn strict_allowlist_sends_to_trusted_and_holds_everyone_else() {
+    let (env, _, owner, recipient, _, stranger, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+
+    client.add_beneficiary(&owner, &recipient);
+    client.set_strict_allowlist(&owner, &true);
+    assert!(client.is_strict_allowlist(&owner));
+
+    assert_eq!(
+        client.send_or_hold(&owner, &recipient, &10),
+        SendResult::Executed
+    );
+    let SendResult::Held(hold_id) = client.send_or_hold(&owner, &stranger, &10) else {
+        panic!("an unlisted recipient must be held");
+    };
+    assert_eq!(token.balance(&stranger), 0);
+    assert_eq!(
+        client.try_release_hold(&hold_id),
+        Err(Ok(Error::HoldStillLocked))
+    );
+
+    env.ledger().set_timestamp(1_700_000_000 + 86_400);
+    client.release_hold(&hold_id);
+    assert_eq!(token.balance(&stranger), 10);
+}
+
+#[test]
+fn strict_allowlist_delays_new_entries_and_disabling() {
+    let (env, _, owner, recipient, _, stranger, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let start = 1_700_000_000;
+
+    // A short hold duration does not shorten the strict delay.
+    client.set_policy(&owner, &0, &0, &1_000_000, &1, &None);
+    client.set_strict_allowlist(&owner, &true);
+    client.add_beneficiary(&owner, &stranger);
+    assert!(!client.is_beneficiary(&owner, &stranger));
+    assert!(matches!(
+        client.send_or_hold(&owner, &stranger, &10),
+        SendResult::Held(_)
+    ));
+
+    client.set_strict_allowlist(&owner, &false);
+    env.ledger().set_timestamp(start + 100);
+    client.set_strict_allowlist(&owner, &false);
+    env.ledger().set_timestamp(start + 86_399);
+    assert!(client.is_strict_allowlist(&owner));
+    assert!(!client.is_beneficiary(&owner, &stranger));
+
+    env.ledger().set_timestamp(start + 86_400);
+    assert!(client.is_beneficiary(&owner, &stranger));
+    assert!(!client.is_strict_allowlist(&owner));
+    assert_eq!(
+        client.send_or_hold(&owner, &recipient, &10),
+        SendResult::Executed
+    );
+}
+
+#[test]
+fn strict_allowlist_covers_batch_and_delegated_sends() {
+    let (env, _, owner, recipient, _, stranger, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let delegate = Address::generate(&env);
+    TokenClient::new(&env, &token_id).approve(&owner, &contract_id, &1_000, &10_000);
+    client.authorize_delegate(&owner, &delegate, &0, &0, &0, &soroban_sdk::vec![&env]);
+    client.add_beneficiary(&owner, &recipient);
+    client.set_strict_allowlist(&owner, &true);
+
+    let items = soroban_sdk::vec![
+        &env,
+        BatchTransferItem {
+            to: recipient.clone(),
+            amount: 10
+        },
+        BatchTransferItem {
+            to: stranger.clone(),
+            amount: 10
+        }
+    ];
+    assert_eq!(
+        client.try_batch_send(&owner, &items),
+        Err(Ok(Error::RecipientNotAllowed))
+    );
+    assert_eq!(
+        client.try_delegated_send(&owner, &delegate, &stranger, &10),
+        Err(Ok(Error::RecipientNotAllowed))
+    );
+    client.delegated_send(&owner, &delegate, &recipient, &10);
+}
+
+#[test]
 fn constructor_pins_admin_and_token() {
     let (env, admin, _, _, _, _, token_id, contract_id) = setup_env();
     let client = TellaPolicyContractClient::new(&env, &contract_id);

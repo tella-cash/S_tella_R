@@ -403,3 +403,101 @@ export async function invokePolicySetPolicy({
     ],
   });
 }
+
+/**
+ * Adds a trusted beneficiary via `add_beneficiary(owner, beneficiary)`. While
+ * strict mode is on, the entry only takes effect after the contract timelock.
+ */
+export async function invokePolicyAddBeneficiary({
+  ownerAddress,
+  secretCiphertext,
+  beneficiaryAddress,
+  server,
+}: {
+  ownerAddress: string;
+  secretCiphertext: string;
+  beneficiaryAddress: string;
+  server?: PolicyRpc;
+}): Promise<{ txHash: string; outcome: unknown }> {
+  return submitPolicyContractCall({
+    signerAddress: ownerAddress,
+    secretCiphertext,
+    method: "add_beneficiary",
+    args: [
+      new Address(ownerAddress).toScVal(),
+      new Address(beneficiaryAddress).toScVal(),
+    ],
+    server,
+  });
+}
+
+/** Removes a trusted beneficiary immediately via `remove_beneficiary`. */
+export async function invokePolicyRemoveBeneficiary({
+  ownerAddress,
+  secretCiphertext,
+  beneficiaryAddress,
+  server,
+}: {
+  ownerAddress: string;
+  secretCiphertext: string;
+  beneficiaryAddress: string;
+  server?: PolicyRpc;
+}): Promise<{ txHash: string; outcome: unknown }> {
+  return submitPolicyContractCall({
+    signerAddress: ownerAddress,
+    secretCiphertext,
+    method: "remove_beneficiary",
+    args: [
+      new Address(ownerAddress).toScVal(),
+      new Address(beneficiaryAddress).toScVal(),
+    ],
+    server,
+  });
+}
+
+/**
+ * Turns strict allowlist mode on (at once) or off (after the contract
+ * timelock) via `set_strict_allowlist(owner, enabled)`.
+ */
+export async function invokePolicySetStrictAllowlist({
+  ownerAddress,
+  secretCiphertext,
+  enabled,
+  server,
+}: {
+  ownerAddress: string;
+  secretCiphertext: string;
+  enabled: boolean;
+  server?: PolicyRpc;
+}): Promise<{ txHash: string; outcome: unknown }> {
+  return submitPolicyContractCall({
+    signerAddress: ownerAddress,
+    secretCiphertext,
+    method: "set_strict_allowlist",
+    args: [new Address(ownerAddress).toScVal(), nativeToScVal(enabled)],
+    server,
+  });
+}
+
+/**
+ * Simulates `is_beneficiary(owner, beneficiary)`. Returns `null` if no
+ * contract is deployed on the active network.
+ */
+export async function readOnChainIsBeneficiary(
+  ownerAddress: string,
+  beneficiaryAddress: string,
+  server?: Pick<rpc.Server, "getAccount" | "simulateTransaction">,
+): Promise<boolean | null> {
+  if (!getPolicyContractId()) return null;
+  return Boolean(
+    await simulatePolicyRead(
+      ownerAddress,
+      "is_beneficiary",
+      [
+        new Address(ownerAddress).toScVal(),
+        new Address(beneficiaryAddress).toScVal(),
+      ],
+      server,
+    ),
+  );
+}

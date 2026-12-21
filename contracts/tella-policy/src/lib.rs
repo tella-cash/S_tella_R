@@ -13,6 +13,8 @@
 //! - Bounded delegated-signer policies (`authorize_delegate` / `revoke_delegate` /
 //!   `delegated_send`) for AI agents, recurring bots, or secondary devices with
 //!   hard per-tx caps, rolling 24h caps, recipient allowlists, and expiry.
+//! - Per-owner beneficiary allowlist (max 25) with an optional strict mode that
+//!   timelocks sends to anyone else.
 //! - Admin emergency circuit breaker (`pause` / `unpause`) with safe-exit
 //!   `cancel_hold` refunds preserved during pause, plus SEP-49 gated WASM
 //!   `upgrade`.
@@ -49,6 +51,9 @@ const DAILY_WINDOW_SECS: u64 = 86_400;
 const MAX_HOLD_DURATION_SECS: u64 = 7 * 86_400;
 const MAX_ALLOWED_RECIPIENTS: u32 = 10;
 const MAX_BATCH_RECIPIENTS: u32 = 10;
+const MAX_BENEFICIARIES: u32 = 25;
+/// Floor for the strict-allowlist delay, whatever `hold_duration_secs` says.
+const MIN_STRICT_DELAY_SECS: u64 = 86_400;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,6 +80,11 @@ pub enum DataKey {
     Delegate(Address, Address),
     /// Per-(owner, delegate) rolling 24h spend window (persistent storage).
     DelegateDailySpend(Address, Address),
+    /// Per-owner beneficiary allowlist, capped at 25 (persistent storage).
+    Beneficiaries(Address),
+    /// Present while strict allowlist mode is on. Holds the timestamp at which
+    /// a requested disable takes effect, or 0 if none (persistent storage).
+    StrictAllowlist(Address),
 }
 
 #[contracttype]
@@ -146,6 +156,14 @@ pub struct BatchTransferItem {
     pub amount: i128,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Beneficiary {
+    pub address: Address,
+    /// Ledger timestamp from which this entry counts as trusted.
+    pub active_at: u64,
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -167,6 +185,7 @@ pub enum Error {
     RecipientNotAllowed = 15,
     TooManyAllowedRecipients = 16,
     InvalidBatch = 17,
+    TooManyBeneficiaries = 18,
 }
 
 #[contractevent]
@@ -318,6 +337,35 @@ pub struct DelegatedSendExecuted {
     pub amount: i128,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BeneficiaryAdded {
+    #[topic]
+    pub owner: Address,
+    #[topic]
+    pub beneficiary: Address,
+    pub active_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BeneficiaryRemoved {
+    #[topic]
+    pub owner: Address,
+    #[topic]
+    pub beneficiary: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StrictAllowlistUpdated {
+    #[topic]
+    pub owner: Address,
+    pub enabled: bool,
+    /// When the change takes effect.
+    pub effective_at: u64,
+}
+
 fn bump_instance(env: &Env) {
     env.storage()
         .instance()
@@ -369,6 +417,41 @@ fn require_not_paused(env: &Env) -> Result<(), Error> {
         return Err(Error::ContractPaused);
     }
     Ok(())
+}
+
+fn read_beneficiaries(env: &Env, owner: &Address) -> Vec<Beneficiary> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Beneficiaries(owner.clone()))
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn is_strict(env: &Env, owner: &Address) -> bool {
+    let disable_at: Option<u64> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::StrictAllowlist(owner.clone()));
+    match disable_at {
+        Some(at) => at == 0 || env.ledger().timestamp() < at,
+        None => false,
+    }
+}
+
+/// How long strict mode delays anything that would widen where funds can go.
+fn strict_delay(policy: &SpendPolicy) -> u64 {
+    policy.hold_duration_secs.max(MIN_STRICT_DELAY_SECS)
+}
+
+fn is_trusted(env: &Env, owner: &Address, to: &Address) -> bool {
+    let now = env.ledger().timestamp();
+    read_beneficiaries(env, owner)
+        .iter()
+        .any(|b| b.address == *to && b.active_at <= now)
+}
+
+/// Whether strict mode applies to a send from `owner` to `to`.
+fn is_blocked_by_allowlist(env: &Env, owner: &Address, to: &Address) -> bool {
+    is_strict(env, owner) && !is_trusted(env, owner, to)
 }
 
 #[contract]
@@ -576,8 +659,117 @@ impl TellaPolicyContract {
         Ok(())
     }
 
+    /// Adds `beneficiary` to `owner`'s allowlist. While strict mode is on the
+    /// entry only counts after the timelock, so a stolen signing session cannot
+    /// trust its own address and drain to it at once. Re-adding is a no-op.
+    pub fn add_beneficiary(env: Env, owner: Address, beneficiary: Address) -> Result<(), Error> {
+        owner.require_auth();
+
+        let mut list = read_beneficiaries(&env, &owner);
+        if list.iter().any(|b| b.address == beneficiary) {
+            return Ok(());
+        }
+        if list.len() >= MAX_BENEFICIARIES {
+            return Err(Error::TooManyBeneficiaries);
+        }
+
+        let now = env.ledger().timestamp();
+        let active_at = if is_strict(&env, &owner) {
+            let delay = strict_delay(&Self::get_policy(env.clone(), owner.clone()));
+            now.checked_add(delay).ok_or(Error::Overflow)?
+        } else {
+            now
+        };
+        list.push_back(Beneficiary {
+            address: beneficiary.clone(),
+            active_at,
+        });
+        set_persistent(&env, &DataKey::Beneficiaries(owner.clone()), &list);
+        bump_instance(&env);
+
+        BeneficiaryAdded {
+            owner,
+            beneficiary,
+            active_at,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Removes `beneficiary` immediately, including one still waiting out its
+    /// timelock. Removing an unknown address is a no-op.
+    pub fn remove_beneficiary(
+        env: Env,
+        owner: Address,
+        beneficiary: Address,
+    ) -> Result<(), Error> {
+        owner.require_auth();
+
+        let mut list = read_beneficiaries(&env, &owner);
+        let Some(index) = list.iter().position(|b| b.address == beneficiary) else {
+            return Ok(());
+        };
+        list.remove(index as u32);
+        set_persistent(&env, &DataKey::Beneficiaries(owner.clone()), &list);
+        bump_instance(&env);
+
+        BeneficiaryRemoved { owner, beneficiary }.publish(&env);
+        Ok(())
+    }
+
+    /// Whether `beneficiary` is allowlisted and past any timelock.
+    pub fn is_beneficiary(env: Env, owner: Address, beneficiary: Address) -> bool {
+        is_trusted(&env, &owner, &beneficiary)
+    }
+
+    /// Every entry, including those still waiting out their timelock.
+    pub fn get_beneficiaries(env: Env, owner: Address) -> Vec<Beneficiary> {
+        read_beneficiaries(&env, &owner)
+    }
+
+    /// Turns strict allowlist mode on (immediately) or off (after the timelock).
+    /// Enabling again cancels a pending disable.
+    pub fn set_strict_allowlist(env: Env, owner: Address, enabled: bool) -> Result<(), Error> {
+        owner.require_auth();
+
+        let key = DataKey::StrictAllowlist(owner.clone());
+        let now = env.ledger().timestamp();
+        let effective_at = if enabled {
+            set_persistent(&env, &key, &0u64);
+            now
+        } else if is_strict(&env, &owner) {
+            let pending: u64 = env.storage().persistent().get(&key).unwrap_or(0);
+            // A second request must not push the date back.
+            let disable_at = if pending > 0 {
+                pending
+            } else {
+                let delay = strict_delay(&Self::get_policy(env.clone(), owner.clone()));
+                now.checked_add(delay).ok_or(Error::Overflow)?
+            };
+            set_persistent(&env, &key, &disable_at);
+            disable_at
+        } else {
+            env.storage().persistent().remove(&key);
+            now
+        };
+        bump_instance(&env);
+
+        StrictAllowlistUpdated {
+            owner,
+            enabled,
+            effective_at,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn is_strict_allowlist(env: Env, owner: Address) -> bool {
+        is_strict(&env, &owner)
+    }
+
     /// Executes a policy-checked USDC transfer, or escrows it in a timelocked hold when
-    /// `amount >= policy.hold_threshold`.
+    /// `amount >= policy.hold_threshold`, or when strict allowlist mode is on and
+    /// `to` is not a trusted beneficiary.
     pub fn send_or_hold(
         env: Env,
         owner: Address,
@@ -630,7 +822,8 @@ impl TellaPolicyContract {
 
         let token_client = token::Client::new(&env, &token_id);
 
-        if policy.hold_threshold > 0 && amount >= policy.hold_threshold {
+        let unlisted = is_blocked_by_allowlist(&env, &owner, &to);
+        if unlisted || (policy.hold_threshold > 0 && amount >= policy.hold_threshold) {
             let hold_id: u64 = env
                 .storage()
                 .instance()
@@ -639,9 +832,12 @@ impl TellaPolicyContract {
             let next_id = hold_id.checked_add(1).ok_or(Error::Overflow)?;
             env.storage().instance().set(&DataKey::NextHoldId, &next_id);
 
-            let release_at = now
-                .checked_add(policy.hold_duration_secs)
-                .ok_or(Error::Overflow)?;
+            let duration = if unlisted {
+                strict_delay(&policy)
+            } else {
+                policy.hold_duration_secs
+            };
+            let release_at = now.checked_add(duration).ok_or(Error::Overflow)?;
 
             let hold = HeldTransfer {
                 id: hold_id,
@@ -705,6 +901,10 @@ impl TellaPolicyContract {
             if policy.max_single > 0 && item.amount > policy.max_single {
                 return Err(Error::ExceedsSingleLimit);
             }
+            // A batch has no hold path, so strict mode refuses instead.
+            if is_blocked_by_allowlist(&env, &owner, &item.to) {
+                return Err(Error::RecipientNotAllowed);
+            }
             total = total.checked_add(item.amount).ok_or(Error::Overflow)?;
         }
 
@@ -748,6 +948,7 @@ impl TellaPolicyContract {
 
     /// Read-only dry-run simulator predicting whether `amount` would execute
     /// immediately, trigger a timelocked hold, or be rejected by policy/freeze.
+    /// It takes no recipient, so it cannot predict a strict-allowlist hold.
     pub fn simulate_send(env: Env, owner: Address, amount: i128) -> Result<SendResult, Error> {
         require_not_paused(&env)?;
         if amount <= 0 {
@@ -962,6 +1163,11 @@ impl TellaPolicyContract {
         if !delegate_policy.allowed_recipients.is_empty()
             && !delegate_policy.allowed_recipients.contains(&to)
         {
+            return Err(Error::RecipientNotAllowed);
+        }
+
+        // A delegate never gets around the owner's strict allowlist.
+        if is_blocked_by_allowlist(&env, &owner, &to) {
             return Err(Error::RecipientNotAllowed);
         }
 
