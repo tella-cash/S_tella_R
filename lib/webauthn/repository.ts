@@ -1,4 +1,5 @@
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
+import { sanitizeDeviceLabel } from "./device-label";
 
 /**
  * Persistence for WebAuthn passkeys and in-flight ceremony challenges.
@@ -48,7 +49,7 @@ export async function renameCredential(
   const supabase = getSupabaseAdmin();
   const { data, error } = await supabase
     .from("tella_webauthn_credentials")
-    .update({ device_label: deviceLabel.trim().slice(0, 64) })
+    .update({ device_label: sanitizeDeviceLabel(deviceLabel) })
     .eq("user_id", userId)
     .eq("credential_id", credentialId)
     .select("credential_id");
@@ -161,7 +162,7 @@ export async function saveCredential(args: {
     public_key: args.publicKey,
     counter: args.counter,
     transports: args.transports,
-    device_label: args.deviceLabel,
+    device_label: sanitizeDeviceLabel(args.deviceLabel),
   });
 
   if (error) throw new Error(`saveCredential: ${error.message}`);

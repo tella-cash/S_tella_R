@@ -17,6 +17,7 @@ import {
 } from "@/lib/wallet/smart-account";
 import { getRpConfig } from "./config";
 import { listCredentials, type StoredCredential } from "./repository";
+import { deviceLabelFromUserAgent } from "./device-label";
 
 const textEncoder = new TextEncoder();
 
@@ -155,11 +156,5 @@ export function decodeCap51Signature(
 
 /** A short human label for the enrolling device, from the User-Agent. */
 export function deviceLabelFromRequest(request: Request): string | null {
-  const ua = request.headers.get("user-agent") ?? "";
-  if (/iphone|ipad|ios/i.test(ua)) return "iPhone / iPad";
-  if (/macintosh|mac os/i.test(ua)) return "Mac";
-  if (/android/i.test(ua)) return "Android";
-  if (/windows/i.test(ua)) return "Windows";
-  if (/linux/i.test(ua)) return "Linux";
-  return ua ? ua.slice(0, 60) : null;
+  return deviceLabelFromUserAgent(request.headers.get("user-agent") ?? "");
 }

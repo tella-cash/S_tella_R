@@ -20,6 +20,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- New passkeys are labelled by browser and platform ("Safari on iPhone"), and
+  all passkey labels are stripped of markup and control characters and capped
+  at 64 characters.
+- The `/confirm` success card links to Stellar Expert and the public receipt
+  page, with a share button. It no longer redirects to the chat on its own;
+  the "Back to" button does that.
 - `tella-policy` accepts up to 3 guardians (`set_guardians`). Any one can
   freeze; two can propose recovery to a new address, executable after 48 hours
   and cancellable by the owner until then. Recovery moves contract state and
