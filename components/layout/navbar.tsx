@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { motion, AnimatePresence, useScroll, useTransform } from "framer-motion";
@@ -15,6 +15,7 @@ export function Navbar() {
   const borderOpacity = useTransform(scrollY, [0, 80], [0, 0.08]);
 
   const [open, setOpen] = useState(false);
+  const toggleRef = useRef<HTMLButtonElement>(null);
 
   // Lock body scroll while the mobile sheet is open.
   useEffect(() => {
@@ -24,6 +25,19 @@ export function Navbar() {
     return () => {
       document.body.style.overflow = prev;
     };
+  }, [open]);
+
+  // Escape closes the sheet and hands focus back to the button that opened
+  // it, so a keyboard user is not left stranded somewhere in the page.
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setOpen(false);
+      toggleRef.current?.focus();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
   }, [open]);
 
   // Close the sheet if the viewport grows past the mobile breakpoint.
@@ -52,7 +66,12 @@ export function Navbar() {
       }}
     >
       <div className="mx-auto flex max-w-[1400px] items-center justify-between px-6 py-5">
-        <Link href="/" aria-label="Tella - home" data-cursor="grow">
+        <Link
+          href="/"
+          aria-label="Tella - home"
+          data-cursor="grow"
+          className="inline-flex min-h-11 items-center"
+        >
           <BrandMark />
         </Link>
 
@@ -62,7 +81,7 @@ export function Navbar() {
               <li key={link.href}>
                 <a
                   href={link.href}
-                  className="group relative transition-colors hover:text-ink-900"
+                  className="group relative inline-flex min-h-11 items-center transition-colors hover:text-ink-900"
                 >
                   {link.label}
                   <span className="absolute -bottom-1 left-0 h-px w-full origin-left scale-x-0 bg-ink-900 transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:scale-x-100" />
@@ -80,7 +99,7 @@ export function Navbar() {
               rel="noopener"
               aria-label="Chat on Telegram"
               data-cursor="grow"
-              className="grid h-10 w-10 place-items-center rounded-full bg-ink-900 transition-transform duration-300 hover:-translate-y-0.5"
+              className="grid h-11 w-11 place-items-center rounded-full bg-ink-900 transition-transform duration-300 hover:-translate-y-0.5"
             >
               <Image src={telegramIcon} alt="" width={17} height={17} />
             </a>
@@ -89,19 +108,20 @@ export function Navbar() {
             href={SITE.whatsappLink}
             target="_blank"
             rel="noopener"
-            className="text-base"
+            className="inline-flex min-h-11 items-center text-base"
           >
             Try it now
           </MagneticCta>
         </div>
 
         <button
+          ref={toggleRef}
           type="button"
           aria-label={open ? "Close menu" : "Open menu"}
           aria-expanded={open}
           aria-controls="mobile-nav"
           onClick={() => setOpen((v) => !v)}
-          className="relative grid h-10 w-10 place-items-center rounded-md text-ink-900 transition-colors hover:bg-ink-900/5 md:hidden"
+          className="relative grid h-11 w-11 place-items-center rounded-md text-ink-900 transition-colors hover:bg-ink-900/5 md:hidden"
         >
           <span className="sr-only">Menu</span>
           <span aria-hidden="true" className="relative block h-4 w-5">
@@ -144,7 +164,7 @@ export function Navbar() {
                     <a
                       href={link.href}
                       onClick={() => setOpen(false)}
-                      className="block rounded-md py-3 transition-colors hover:text-ink-900"
+                      className="block min-h-11 rounded-md py-3 transition-colors hover:text-ink-900"
                     >
                       {link.label}
                     </a>
@@ -155,6 +175,7 @@ export function Navbar() {
                     href={SITE.whatsappLink}
                     target="_blank"
                     rel="noopener"
+                    className="inline-flex min-h-11 items-center"
                   >
                     Try it now
                   </MagneticCta>
@@ -165,7 +186,7 @@ export function Navbar() {
                       href={SITE.telegramLink}
                       target="_blank"
                       rel="noopener"
-                      className="!bg-ink-900"
+                      className="inline-flex min-h-11 items-center !bg-ink-900"
                     >
                       Chat on Telegram
                     </MagneticCta>

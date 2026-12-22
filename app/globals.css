@@ -75,6 +75,17 @@ h4, h5, h6 {
   color: white;
 }
 
+/* Keyboard focus. Deliberately NOT in a cascade layer: several controls carry
+   Tailwind's `outline-none`, and an unlayered rule is what lets this one win
+   over it. Scoped to links, buttons and the like — text inputs draw their own
+   focus ring (see the PIN fields) and would otherwise get two. :where() keeps
+   specificity at zero so a component can still opt out with its own
+   `focus-visible:` utility. Shown for keyboard focus only, never on a tap. */
+:where(a[href], button, summary, select, [role="button"], [tabindex]:not([tabindex="-1"])):focus-visible {
+  outline: 2px solid var(--color-accent-500);
+  outline-offset: 2px;
+}
+
 /* Keyframes used across the page */
 @keyframes pulse-dot {
   0%, 100% { opacity: 0.4; }
