@@ -97,3 +97,55 @@ export async function createBeneficiary({
 
   return { ok: true, beneficiary: data as Beneficiary };
 }
+
+/**
+ * Remove one saved contact. Scoped by BOTH id and user_id, so a stale or
+ * forged id can never delete another account's row.
+ *
+ * Returns whether a row was actually removed — false means it was already
+ * gone (a double tap, or removed from another channel), which the caller
+ * reports as such rather than as a failure.
+ */
+export async function deleteBeneficiary(
+  userId: string,
+  beneficiaryId: string,
+): Promise<boolean> {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("tella_beneficiaries")
+    .delete()
+    .eq("id", beneficiaryId)
+    .eq("user_id", userId)
+    .select("id");
+
+  if (error) throw new Error(`deleteBeneficiary failed: ${error.message}`);
+  return (data?.length ?? 0) > 0;
+}
+
+export type RenameBeneficiaryResult = "ok" | "label_taken" | "not_found";
+
+/**
+ * Change a saved contact's label. The address it points at never changes —
+ * only what the user calls it. Scoped by id AND user_id for the same reason
+ * as deleteBeneficiary.
+ */
+export async function renameBeneficiary(
+  userId: string,
+  beneficiaryId: string,
+  label: string,
+): Promise<RenameBeneficiaryResult> {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("tella_beneficiaries")
+    .update({ label: label.trim() })
+    .eq("id", beneficiaryId)
+    .eq("user_id", userId)
+    .select("id");
+
+  if (error) {
+    // The case-insensitive (user_id, lower(label)) unique index.
+    if (error.code === "23505") return "label_taken";
+    throw new Error(`renameBeneficiary failed: ${error.message}`);
+  }
+  return (data?.length ?? 0) > 0 ? "ok" : "not_found";
+}
