@@ -74,8 +74,11 @@ export async function recordAuthAttempt(
     | { allowed: boolean; attempts: number; locked_until: string | null }
     | undefined;
 
-  if (!row) {
-    console.error("[rate-limit] attempt check returned no row, refusing", { scope });
+  // `typeof` rather than truthiness: a reply that carries no boolean verdict
+  // is not a verdict, and passing `allowed: undefined` along would leave every
+  // caller to remember that undefined means "no".
+  if (!row || typeof row.allowed !== "boolean") {
+    console.error("[rate-limit] attempt check returned no usable row, refusing", { scope });
     return { allowed: false, attempts: max, retryAfterSeconds: lockoutSeconds };
   }
 
