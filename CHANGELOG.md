@@ -31,6 +31,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   Testnet, and `/api/demo/testnet-sandbox` can verify either router read-only
   (`action: "verify_router"`). `STELLAR_DEPOSIT_ROUTER_CONTRACT_ID` now applies
   only to the active network.
+- `/history` shows your last 5 USDC transactions (direction, amount,
+  counterparty, time and a Stellar Expert link), with a "History page N"
+  button to page back through older ones.
 - A refused send now says whether the wallet is still activating or not yet
   set up, and what to do about it.
 - `/status` chat command: network, linked Telegram username, truncated

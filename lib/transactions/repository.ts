@@ -1,5 +1,6 @@
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import type { tellaTransaction, TransactionDirection } from "@/lib/supabase/types";
+import { pageRange } from "@/lib/agent/history";
 
 export async function recordTransaction({
   userId,
@@ -252,6 +253,30 @@ export async function completeStellarSend(
       error: error.message,
     });
   }
+}
+
+/**
+ * One page of a user's transactions for `/history`, newest first, scoped
+ * strictly to `userId`. Fetches one row more than `pageSize` so the caller
+ * knows whether an older page exists without a separate count query.
+ */
+export async function listTransactionsPage(
+  userId: string,
+  page: number,
+  pageSize: number,
+): Promise<{ transactions: tellaTransaction[]; hasNext: boolean }> {
+  const { from, to } = pageRange(page, pageSize);
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("tella_transactions")
+    .select("*")
+    .eq("user_id", userId)
+    .order("created_at", { ascending: false })
+    .range(from, to);
+
+  if (error) throw new Error(`listTransactionsPage failed: ${error.message}`);
+  const rows = (data ?? []) as tellaTransaction[];
+  return { transactions: rows.slice(0, pageSize), hasNext: rows.length > pageSize };
 }
 
 export async function listRecentTransactions(

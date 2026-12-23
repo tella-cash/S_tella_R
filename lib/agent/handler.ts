@@ -27,9 +27,10 @@ import {
   createBeneficiary,
   listBeneficiaries,
 } from "@/lib/beneficiaries/repository";
-import { listRecentTransactions } from "@/lib/transactions/repository";
+import { listTransactionsPage } from "@/lib/transactions/repository";
+import { HISTORY_PAGE_SIZE, parseHistoryRequest, renderHistoryPage } from "@/lib/agent/history";
 import { getWalletBalances } from "@/lib/wallet/stellar";
-import { isMainnet, stellarNetwork } from "@/lib/wallet/network";
+import { explorerTxUrl, isMainnet, stellarNetwork } from "@/lib/wallet/network";
 import { listChannels } from "@/lib/messaging/channels";
 import { userHasCredential } from "@/lib/webauthn/repository";
 import { getUsdToNgnRate, usdToNgn } from "@/lib/fx/naira";
@@ -253,6 +254,11 @@ export async function handleIncomingMessage(
   // Read-only, so it answers without disturbing a flow in progress. Above the
   // flows so "/status" is never taken as a recipient or a beneficiary name.
   if (isStatusRequest(text)) return { reply: await getStatusReply(user) };
+
+  // `/history [page]`, also reached by tapping a "History page N" button.
+  // Read-only, so it sits with /status above the flows.
+  const historyPage = parseHistoryRequest(text);
+  if (historyPage !== null) return getHistoryReply(user, historyPage);
 
   // Sits below the kill switch and above the decoder-backed flows. Below,
   // because someone mid-send whose phone has just been taken must reach
@@ -1038,7 +1044,7 @@ async function handleOnboardedUser({
     case "ADDRESS":
       return { ...addressReply(user), choices: QUICK_CHOICES };
     case "HISTORY":
-      return { reply: await getHistoryReply(user), choices: QUICK_CHOICES };
+      return getHistoryReply(user, 1);
     case "SEND":
       // Reached when mapDecodedSend refused, which it does unless BOTH an
       // amount and a recipient were read. That covers a tapped Send button and
@@ -2256,36 +2262,18 @@ async function getStatusReply(user: tellaUser): Promise<string> {
   });
 }
 
-const DIRECTION_ICON = { sent: "↗", received: "↙" } as const;
-const STATUS_ICON = { submitted: "⏳", complete: "✅" } as const;
-
-async function getHistoryReply(user: tellaUser): Promise<string> {
-  const name = firstName(user);
-  const transactions = await listRecentTransactions(user.id, 10);
-
-  if (transactions.length === 0) {
-    return `You don't have any transactions yet, ${name}. Once you send or receive, they'll show up here.`;
-  }
-
-  const dateFormatter = new Intl.DateTimeFormat("en-NG", {
-    timeZone: "Africa/Lagos",
-    day: "2-digit",
-    month: "short",
-    hour: "numeric",
-    minute: "2-digit",
+async function getHistoryReply(
+  user: tellaUser,
+  page: number,
+): Promise<{ reply: string; choices: Choice[] }> {
+  const { transactions, hasNext } = await listTransactionsPage(user.id, page, HISTORY_PAGE_SIZE);
+  const rendered = renderHistoryPage({
+    name: firstName(user),
+    page,
+    transactions,
+    hasNext,
+    explorerTxUrl,
   });
-
-  const lines = transactions.map((t, i) => {
-    const verb = t.direction === "sent" ? "Sent" : "Received";
-    const counterparty = t.counterparty_label ?? "an external wallet";
-    const preposition = t.direction === "sent" ? "to" : "from";
-    const amount = `${t.amount_usdc} USDC`;
-    const when = dateFormatter.format(new Date(t.created_at));
-    return [
-      `${i + 1}️⃣ ${DIRECTION_ICON[t.direction]} ${verb} ${amount} ${preposition} ${counterparty}`,
-      `    ${when} · ${STATUS_ICON[t.status]} ${t.status === "complete" ? "Complete" : "Processing"}`,
-    ].join("\n");
-  });
-
-  return [`📜 *Your last ${transactions.length} transactions*`, "", ...lines].join("\n\n");
+  // The quick menu follows the paging buttons, so a user can move on without typing.
+  return { reply: rendered.reply, choices: [...rendered.choices, ...QUICK_CHOICES] };
 }
