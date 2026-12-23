@@ -945,4 +945,72 @@ mod test {
         assert_eq!(claimed, 25 * USDC);
         assert_eq!(router.get_virtual_balance(&muxed_id), 0);
     }
+
+    #[test]
+    fn clear_route_redirects_subsequent_deposits_to_virtual_balance() {
+        let (_env, client, _admin, token_id, sender, recipient) = setup();
+        let token = TokenClient::new(&_env, &token_id);
+        let muxed_id: u64 = 1234;
+        let target = MuxedAddress::new(client.address.clone(), muxed_id);
+
+        client.register_route(&muxed_id, &recipient);
+        assert_eq!(
+            client.deposit(&sender, &target, &(10 * USDC)),
+            DepositOutcome::Routed(muxed_id)
+        );
+        assert_eq!(token.balance(&recipient), 10 * USDC);
+        assert_eq!(client.get_virtual_balance(&muxed_id), 0);
+
+        client.clear_route(&muxed_id);
+        assert_eq!(client.get_route(&muxed_id), None);
+
+        assert_eq!(
+            client.deposit(&sender, &target, &(15 * USDC)),
+            DepositOutcome::Credited(muxed_id)
+        );
+        assert_eq!(token.balance(&recipient), 10 * USDC);
+        assert_eq!(client.get_virtual_balance(&muxed_id), 15 * USDC);
+        assert_eq!(token.balance(&client.address), 15 * USDC);
+    }
+
+    #[test]
+    fn pause_and_unpause_control_deposit_execution() {
+        let (_env, client, _admin, _token_id, sender, recipient) = setup();
+        let muxed_id: u64 = 4321;
+        let target = MuxedAddress::new(client.address.clone(), muxed_id);
+
+        client.register_route(&muxed_id, &recipient);
+
+        client.pause();
+        assert_eq!(
+            client.try_deposit(&sender, &target, &(5 * USDC)),
+            Err(Ok(Error::ContractPaused))
+        );
+
+        client.unpause();
+        assert_eq!(
+            client.deposit(&sender, &target, &(5 * USDC)),
+            DepositOutcome::Routed(muxed_id)
+        );
+    }
+
+    #[test]
+    fn deposit_rejects_zero_and_negative_amounts_and_claim_rejects_empty_balance() {
+        let (_env, client, admin, _token_id, sender, recipient) = setup();
+        let muxed_id: u64 = 9999;
+        let target = MuxedAddress::new(client.address.clone(), muxed_id);
+
+        assert_eq!(
+            client.try_deposit(&sender, &target, &0),
+            Err(Ok(Error::InvalidAmount))
+        );
+        assert_eq!(
+            client.try_deposit(&sender, &target, &-100),
+            Err(Ok(Error::InvalidAmount))
+        );
+        assert_eq!(
+            client.try_claim(&admin, &muxed_id, &recipient),
+            Err(Ok(Error::NothingToClaim))
+        );
+    }
 }
