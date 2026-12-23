@@ -130,7 +130,8 @@ Serves the dynamic SEP-0001 Stellar Info File (also exposed at `/.well-known/ste
 
 Powers the `/demo` Protocol 30 interactive sandbox. Derives a deterministic CAP-0084 `W...` muxed deposit address against Testnet `tella-deposit-router`, queries live Testnet RPC Protocol 30 status and contract TTL, and optionally provisions and Friendbot-funds an ephemeral Testnet account.
 
-- **Auth:** None (Testnet-only sandbox).
+- **Auth:** None. Testnet-only, except the read-only `verify_router` action below.
+- **Router verification:** `{ "action": "verify_router", "network": "TESTNET" | "PUBLIC" }` (default `TESTNET`) reads the deposit router's contract instance and compares its WASM hash with the deployment manifest. It builds and submits no transaction. Mainnet reads use `STELLAR_MAINNET_RPC_URL`, or `STELLAR_RPC_URL` on a Mainnet deployment. Returns `deployed: false` when no router exists, `503` without a Mainnet RPC, `502` if the lookup fails. Any other action with `network: "PUBLIC"` returns `400`.
 - **Request Body:**
 ```json
 {

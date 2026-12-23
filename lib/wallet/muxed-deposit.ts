@@ -1,5 +1,5 @@
 import { createHash } from "crypto";
-import { StrKey } from "@stellar/stellar-sdk";
+import { Networks, StrKey } from "@stellar/stellar-sdk";
 import testnetManifest from "@/.deployments/testnet.json";
 import mainnetManifest from "@/.deployments/mainnet.json";
 import { isMainnet } from "@/lib/wallet/network";
@@ -198,6 +198,7 @@ export function isValidMuxedContractAddress(value: string): boolean {
 
 interface RouterManifestLike {
   depositRouterContractId?: string | null;
+  depositRouterWasmHash?: string | null;
   contractId: string;
 }
 
@@ -205,15 +206,18 @@ interface RouterManifestLike {
  * Returns the active `TellaDepositRouter` contract ID (`C...`) if deployed,
  * falling back to `STELLAR_DEPOSIT_ROUTER_CONTRACT_ID` env override or the
  * committed network deployment manifest.
+ *
+ * The env override names a contract on the active network only, so it is
+ * ignored when `networkOverride` asks about the other one.
  */
 export function getDepositRouterContractId(
   networkOverride?: "TESTNET" | "PUBLIC",
 ): string | null {
+  const useMainnet = networkOverride ? networkOverride === "PUBLIC" : isMainnet();
   const override = process.env.STELLAR_DEPOSIT_ROUTER_CONTRACT_ID?.trim();
-  if (override && StrKey.isValidContract(override)) {
+  if (override && StrKey.isValidContract(override) && useMainnet === isMainnet()) {
     return override;
   }
-  const useMainnet = networkOverride ? networkOverride === "PUBLIC" : isMainnet();
   const manifest = (
     useMainnet ? mainnetManifest : testnetManifest
   ) as RouterManifestLike;
@@ -244,5 +248,49 @@ export function buildUserMuxedDeposit(
     muxedId: id.toString(),
     routerContractId,
     muxedAddress,
+  };
+}
+
+export interface RouterTarget {
+  network: "TESTNET" | "PUBLIC";
+  networkPassphrase: string;
+  routerContractId: string | null;
+  /** WASM hash the manifest records for `routerContractId`, if it is the manifest's. */
+  manifestWasmHash: string | null;
+  /** Null when no Mainnet provider is configured. May embed an API key: never return it to clients. */
+  rpcUrl: string | null;
+  explorerUrl: string | null;
+}
+
+/**
+ * Everything needed to read the deposit router on a chosen network, whichever
+ * network this deployment itself runs on. Mainnet has no default RPC:
+ * `STELLAR_MAINNET_RPC_URL`, or `STELLAR_RPC_URL` on a Mainnet deployment.
+ */
+export function resolveRouterTarget(
+  network: RouterTarget["network"],
+): RouterTarget {
+  const mainnet = network === "PUBLIC";
+  const manifest = (
+    mainnet ? mainnetManifest : testnetManifest
+  ) as RouterManifestLike;
+  const routerContractId = getDepositRouterContractId(network);
+  const activeRpcUrl =
+    mainnet === isMainnet() ? process.env.STELLAR_RPC_URL?.trim() : undefined;
+
+  return {
+    network,
+    networkPassphrase: mainnet ? Networks.PUBLIC : Networks.TESTNET,
+    routerContractId,
+    manifestWasmHash:
+      routerContractId && routerContractId === manifest.depositRouterContractId
+        ? (manifest.depositRouterWasmHash ?? null)
+        : null,
+    rpcUrl: mainnet
+      ? process.env.STELLAR_MAINNET_RPC_URL?.trim() || activeRpcUrl || null
+      : activeRpcUrl || "https://soroban-testnet.stellar.org",
+    explorerUrl: routerContractId
+      ? `https://stellar.expert/explorer/${mainnet ? "public" : "testnet"}/contract/${routerContractId}`
+      : null,
   };
 }

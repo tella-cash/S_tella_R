@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { StrKey } from "@stellar/stellar-sdk";
+import { Networks, StrKey } from "@stellar/stellar-sdk";
 import {
   buildUserMuxedDeposit,
   decodeMuxedContractAddress,
   deriveMuxedId,
   encodeMuxedContractAddress,
+  getDepositRouterContractId,
   isValidMuxedContractAddress,
+  resolveRouterTarget,
 } from "./muxed-deposit";
+import testnetManifest from "@/.deployments/testnet.json";
 
 const SAMPLE_CONTRACT =
   "CBZAPWINBEP3OD5OJGF53R5FHTHDPRMU5ANA3YEKLIQBIPB42DEGMFX5";
@@ -93,6 +96,66 @@ const SAMPLE_CONTRACT =
       throw new Error(`isValidMuxedContractAddress threw on ${label}: ${String(err)}`);
     }
     assert.equal(result, false, `expected false for ${label}`);
+  }
+}
+
+// 7. Network-aware router resolution
+{
+  const KEYS = [
+    "STELLAR_NETWORK",
+    "STELLAR_RPC_URL",
+    "STELLAR_MAINNET_RPC_URL",
+    "STELLAR_DEPOSIT_ROUTER_CONTRACT_ID",
+  ];
+  const original = new Map(KEYS.map((key) => [key, process.env[key]]));
+  const setEnv = (values: Record<string, string>) => {
+    for (const key of KEYS) delete process.env[key];
+    Object.assign(process.env, values);
+  };
+  const testnetRouter = testnetManifest.depositRouterContractId;
+
+  try {
+    setEnv({});
+    const testnet = resolveRouterTarget("TESTNET");
+    assert.equal(testnet.routerContractId, testnetRouter);
+    assert.equal(testnet.networkPassphrase, Networks.TESTNET);
+    assert.equal(testnet.manifestWasmHash, testnetManifest.depositRouterWasmHash);
+    assert.equal(testnet.rpcUrl, "https://soroban-testnet.stellar.org");
+    assert.match(testnet.explorerUrl ?? "", /explorer\/testnet\//);
+
+    // A Testnet deployment has no Mainnet RPC unless one is named explicitly,
+    // and must not reuse its own.
+    setEnv({ STELLAR_RPC_URL: "https://testnet.example" });
+    const mainnet = resolveRouterTarget("PUBLIC");
+    assert.equal(mainnet.networkPassphrase, Networks.PUBLIC);
+    assert.equal(mainnet.rpcUrl, null);
+    assert.equal(resolveRouterTarget("TESTNET").rpcUrl, "https://testnet.example");
+
+    setEnv({ STELLAR_NETWORK: "PUBLIC", STELLAR_RPC_URL: "https://main.example" });
+    assert.equal(resolveRouterTarget("PUBLIC").rpcUrl, "https://main.example");
+    assert.equal(
+      resolveRouterTarget("TESTNET").rpcUrl,
+      "https://soroban-testnet.stellar.org",
+    );
+
+    // The env override belongs to the active network only.
+    setEnv({ STELLAR_DEPOSIT_ROUTER_CONTRACT_ID: SAMPLE_CONTRACT });
+    assert.equal(getDepositRouterContractId(), SAMPLE_CONTRACT);
+    assert.equal(getDepositRouterContractId("TESTNET"), SAMPLE_CONTRACT);
+    assert.notEqual(getDepositRouterContractId("PUBLIC"), SAMPLE_CONTRACT);
+    assert.equal(resolveRouterTarget("TESTNET").manifestWasmHash, null);
+
+    setEnv({
+      STELLAR_NETWORK: "PUBLIC",
+      STELLAR_DEPOSIT_ROUTER_CONTRACT_ID: SAMPLE_CONTRACT,
+    });
+    assert.equal(getDepositRouterContractId("PUBLIC"), SAMPLE_CONTRACT);
+    assert.equal(getDepositRouterContractId("TESTNET"), testnetRouter);
+  } finally {
+    for (const [key, value] of original) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 }
 
