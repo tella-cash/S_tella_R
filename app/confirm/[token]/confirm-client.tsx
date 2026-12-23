@@ -223,7 +223,7 @@ export function ConfirmClient({
     effectiveStage.kind === "working"
       ? effectiveStage.label
       : effectiveStage.kind === "success"
-        ? `Sent. Reference ${effectiveStage.reference}.`
+        ? `Sent. Reference ${effectiveStage.txHash}.`
         : effectiveStage.kind === "queued"
           ? `Queued. ${effectiveStage.message}`
           : effectiveStage.kind === "error"
