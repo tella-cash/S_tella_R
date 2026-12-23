@@ -1,3 +1,4 @@
+import { exactCount, purgeQuery } from "@/lib/cron/purge-query";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import type { PendingSend, SendPayload } from "@/lib/supabase/types";
 
@@ -109,4 +110,20 @@ export async function deletePendingSend(id: string): Promise<void> {
   const supabase = getSupabaseAdmin();
   const { error } = await supabase.from("tella_pending_send").delete().eq("id", id);
   if (error) throw new Error(`deletePendingSend failed: ${error.message}`);
+}
+
+/**
+ * Cleanup-cron purge of expired, unclaimed sends. A claimed row is either
+ * mid-flight or an unresolved outcome ('unknown', migration 0008) that a person
+ * still has to reconcile, so it is never matched. With `dryRun`, only counts.
+ */
+export async function purgeExpiredPendingSends(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  { now, dryRun }: { now: string; dryRun: boolean },
+): Promise<number> {
+  return exactCount(
+    await purgeQuery(supabase, "tella_pending_send", dryRun)
+      .lt("expires_at", now)
+      .is("claimed_at", null),
+  );
 }

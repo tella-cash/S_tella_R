@@ -13,6 +13,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - `/.well-known/stellar.toml` now publishes a SEP-1 `[[CURRENCIES]]` entry for
   the configured USDC asset, and is covered by unit tests.
+- `/api/cron/cleanup?dryRun=true` previews a purge, and every run reports exact
+  per-table row counts, a total and any failed tables.
 - A refused send now says whether the wallet is still activating or not yet
   set up, and what to do about it.
 - `/status` chat command: network, linked Telegram username, truncated

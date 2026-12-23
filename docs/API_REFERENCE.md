@@ -446,8 +446,10 @@ Retries sponsored Stellar wallet provisioning for users stuck in `wallet_status 
 Purges expired unclaimed `tella_pending_send`, `tella_webauthn_challenges`, `tella_pending_action`, 30-day-old `tella_security_token` and terminal `tella_held_send` rows, 7-day-old dedupe keys, and elapsed `tella_auth_attempts`. Never deletes unresolved `outcome = 'unknown'` sends or active holds.
 
 - **Auth:** `Authorization: Bearer <CRON_SECRET>`
+- **Query:** `dryRun=true` counts the rows that would be deleted without deleting anything. Only `true` and `false` are accepted.
 - **Status Codes:**
-  - `200 OK` — Map of table names to deleted row counts (or `"error: <message>"` per isolated table):
+  - `400 Bad Request` — `dryRun` is not `true` or `false`.
+  - `200 OK` — Exact row counts per table (or `"error: <message>"` per isolated table), plus `dryRun`, `totalRows` and the `failed` table keys:
 ```json
 {
   "pending_sends": 4,
@@ -457,7 +459,10 @@ Purges expired unclaimed `tella_pending_send`, `tella_webauthn_challenges`, `tel
   "processed_notifications": 20,
   "processed_messages": 55,
   "held_sends": 0,
-  "auth_attempts": 3
+  "auth_attempts": 3,
+  "dryRun": false,
+  "totalRows": 95,
+  "failed": []
 }
 ```
   - `401 Unauthorized` — `{ "error": "Unauthorized" }`
