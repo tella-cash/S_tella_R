@@ -1,9 +1,52 @@
+import { StrKey } from "@stellar/stellar-sdk";
 import { NextResponse } from "next/server";
-import { networkPassphrase } from "@/lib/wallet/network";
+import {
+  isMainnet,
+  networkPassphrase,
+  usdcAsset,
+} from "@/lib/wallet/network";
 import { getPolicyContractId } from "@/lib/wallet/policy-contract";
 import { SITE } from "@/lib/data/site";
 
 export const dynamic = "force-dynamic";
+
+/**
+ * SEP-1 `[[CURRENCIES]]` entry for the USDC asset this deployment actually
+ * transacts in. The issuer comes from `STELLAR_USDC_ISSUER`, never from a
+ * built-in default: if it is missing or malformed the block is left out, since
+ * publishing a guessed issuer would tell wallets to trust the wrong asset.
+ */
+function usdcCurrencyLines(): string[] {
+  let asset: { code: string; issuer: string };
+  try {
+    asset = usdcAsset();
+  } catch (err) {
+    console.error("[stellar-toml] omitting CURRENCIES", {
+      message: err instanceof Error ? err.message : String(err),
+    });
+    return [];
+  }
+  if (!StrKey.isValidEd25519PublicKey(asset.issuer)) {
+    console.error(
+      "[stellar-toml] omitting CURRENCIES: STELLAR_USDC_ISSUER is not a G... account",
+    );
+    return [];
+  }
+
+  return [
+    "",
+    "[[CURRENCIES]]",
+    `code="${asset.code}"`,
+    `issuer="${asset.issuer}"`,
+    `status="${isMainnet() ? "live" : "test"}"`,
+    "display_decimals=2",
+    `name="USD Coin"`,
+    `desc="USDC issued by Circle"`,
+    "is_asset_anchored=true",
+    `anchor_asset_type="fiat"`,
+    `anchor_asset="USD"`,
+  ];
+}
 
 /**
  * Dynamic SEP-0001 Stellar Info File served at `/.well-known/stellar.toml`
@@ -36,6 +79,7 @@ export async function GET() {
     "[[PRINCIPALS]]",
     `name="Tella Stellar Maintainers"`,
     `github="tella-cash"`,
+    ...usdcCurrencyLines(),
   ];
 
   if (contractId) {
