@@ -442,6 +442,245 @@ fn delegated_send_enforces_caps_allowlist_expiry_freeze_and_revocation() {
     );
 }
 
+/// Owner policy: 50 USDC single, 100 USDC daily, 25 USDC hold threshold, 24h hold.
+/// Delegate: 40 USDC single, 60 USDC daily, no expiry, allowlist = [recipient].
+fn setup_delegate_with_hold(
+    env: &Env,
+    client: &TellaPolicyContractClient,
+    token: &TokenClient,
+    contract_id: &Address,
+    owner: &Address,
+    recipient: &Address,
+    guardian: &Address,
+) -> Address {
+    let delegate = Address::generate(env);
+    token.approve(owner, contract_id, &2_000_000_000, &100_000);
+    client.set_policy(
+        owner,
+        &500_000_000,
+        &1_000_000_000,
+        &250_000_000,
+        &86_400,
+        &Some(guardian.clone()),
+    );
+    client.authorize_delegate(
+        owner,
+        &delegate,
+        &400_000_000,
+        &600_000_000,
+        &0,
+        &soroban_sdk::vec![env, recipient.clone()],
+    );
+    delegate
+}
+
+#[test]
+fn delegated_send_or_hold_executes_below_threshold() {
+    let (env, _, owner, recipient, guardian, _, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+    let delegate =
+        setup_delegate_with_hold(&env, &client, &token, &contract_id, &owner, &recipient, &guardian);
+
+    let res = client.delegated_send_or_hold(&owner, &delegate, &recipient, &100_000_000);
+    assert_eq!(res, SendResult::Executed);
+
+    // Outer auth is strictly the delegate, never the owner.
+    assert_eq!(
+        env.auths(),
+        std::vec![(
+            delegate.clone(),
+            AuthorizedInvocation {
+                function: AuthorizedFunction::Contract((
+                    contract_id.clone(),
+                    Symbol::new(&env, "delegated_send_or_hold"),
+                    (&owner, &delegate, &recipient, 100_000_000i128).into_val(&env),
+                )),
+                sub_invocations: std::vec![],
+            },
+        )]
+    );
+    assert_eq!(token.balance(&recipient), 100_000_000);
+    assert_eq!(client.get_hold_count(), 0);
+    assert_eq!(client.get_delegate_daily_spend(&owner, &delegate).spent, 100_000_000);
+    assert_eq!(client.get_daily_spend(&owner).spent, 100_000_000);
+}
+
+#[test]
+fn delegated_send_or_hold_escrows_at_threshold_and_owner_can_cancel() {
+    let (env, _, owner, recipient, guardian, _, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+    let delegate =
+        setup_delegate_with_hold(&env, &client, &token, &contract_id, &owner, &recipient, &guardian);
+    let owner_start = token.balance(&owner);
+
+    // Exactly the hold threshold (25 USDC) is escrowed, not sent.
+    let res = client.delegated_send_or_hold(&owner, &delegate, &recipient, &250_000_000);
+    let hold_id = match res {
+        SendResult::Held(id) => id,
+        SendResult::Executed => panic!("expected a hold"),
+    };
+
+    let event = DelegatedSendHeld {
+        owner: owner.clone(),
+        delegate: delegate.clone(),
+        to: recipient.clone(),
+        hold_id,
+        amount: 250_000_000,
+        release_at: 1_700_000_000 + 86_400,
+    };
+    assert_eq!(
+        env.events().all().filter_by_contract(&contract_id),
+        std::vec![event.to_xdr(&env, &contract_id)],
+    );
+
+    let hold = client.get_hold(&hold_id);
+    assert_eq!(hold.owner, owner);
+    assert_eq!(hold.to, recipient);
+    assert_eq!(hold.amount, 250_000_000);
+    assert_eq!(hold.status, HoldStatus::Holding);
+    assert_eq!(hold.release_at, 1_700_000_000 + 86_400);
+    assert_eq!(token.balance(&contract_id), 250_000_000);
+    assert_eq!(token.balance(&recipient), 0);
+    assert_eq!(token.balance(&owner), owner_start - 250_000_000);
+    // The escrow used the owner's allowance through transfer_from.
+    assert_eq!(token.allowance(&owner, &contract_id), 2_000_000_000 - 250_000_000);
+    // A held amount still counts against both rolling windows.
+    assert_eq!(client.get_delegate_daily_spend(&owner, &delegate).spent, 250_000_000);
+    assert_eq!(client.get_daily_spend(&owner).spent, 250_000_000);
+
+    // The delegate cannot release early; the owner cancels any time.
+    assert_eq!(client.try_release_hold(&hold_id), Err(Ok(Error::HoldStillLocked)));
+    client.cancel_hold(&owner, &hold_id);
+    assert_eq!(client.get_hold(&hold_id).status, HoldStatus::Cancelled);
+    assert_eq!(token.balance(&owner), owner_start);
+    assert_eq!(token.balance(&contract_id), 0);
+    assert_eq!(client.try_release_hold(&hold_id), Err(Ok(Error::HoldNotActive)));
+}
+
+#[test]
+fn delegated_send_or_hold_hold_releases_after_window_and_cancel_still_works_when_frozen() {
+    let (env, _, owner, recipient, guardian, _, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+    let delegate =
+        setup_delegate_with_hold(&env, &client, &token, &contract_id, &owner, &recipient, &guardian);
+
+    // First hold is released to the recipient after the 24h window.
+    let first = match client.delegated_send_or_hold(&owner, &delegate, &recipient, &300_000_000) {
+        SendResult::Held(id) => id,
+        SendResult::Executed => panic!("expected a hold"),
+    };
+    env.ledger().set_timestamp(1_700_000_000 + 86_400);
+    client.release_hold(&first);
+    assert_eq!(client.get_hold(&first).status, HoldStatus::Released);
+    assert_eq!(token.balance(&recipient), 300_000_000);
+
+    // Second hold: the guardian freezes the owner; release is blocked but the
+    // owner can still cancel the delegate-created hold.
+    let second = match client.delegated_send_or_hold(&owner, &delegate, &recipient, &300_000_000) {
+        SendResult::Held(id) => id,
+        SendResult::Executed => panic!("expected a hold"),
+    };
+    client.freeze(&owner, &guardian);
+    env.ledger().set_timestamp(1_700_000_000 + 2 * 86_400);
+    assert_eq!(client.try_release_hold(&second), Err(Ok(Error::AccountFrozen)));
+    client.cancel_hold(&owner, &second);
+    assert_eq!(client.get_hold(&second).status, HoldStatus::Cancelled);
+    assert_eq!(token.balance(&recipient), 300_000_000);
+}
+
+#[test]
+fn delegated_send_or_hold_enforces_every_delegated_send_check() {
+    let (env, _, owner, recipient, guardian, stranger, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+    let delegate =
+        setup_delegate_with_hold(&env, &client, &token, &contract_id, &owner, &recipient, &guardian);
+    let unknown = Address::generate(&env);
+
+    assert_eq!(
+        client.try_delegated_send_or_hold(&owner, &delegate, &recipient, &0),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(
+        client.try_delegated_send_or_hold(&owner, &unknown, &recipient, &100_000_000),
+        Err(Ok(Error::DelegateNotAuthorized))
+    );
+    assert_eq!(
+        client.try_delegated_send_or_hold(&owner, &delegate, &stranger, &100_000_000),
+        Err(Ok(Error::RecipientNotAllowed))
+    );
+    // Above the delegate's 40 USDC single cap (and the hold threshold): rejected, not held.
+    assert_eq!(
+        client.try_delegated_send_or_hold(&owner, &delegate, &recipient, &410_000_000),
+        Err(Ok(Error::ExceedsSingleLimit))
+    );
+    assert_eq!(client.get_hold_count(), 0);
+
+    // Delegate daily cap (60 USDC) applies to held amounts too.
+    client.delegated_send_or_hold(&owner, &delegate, &recipient, &400_000_000);
+    assert_eq!(
+        client.try_delegated_send_or_hold(&owner, &delegate, &recipient, &250_000_000),
+        Err(Ok(Error::ExceedsDailyLimit))
+    );
+
+    // Freeze and pause both stop the delegate.
+    client.freeze(&owner, &guardian);
+    assert_eq!(
+        client.try_delegated_send_or_hold(&owner, &delegate, &recipient, &10_000_000),
+        Err(Ok(Error::AccountFrozen))
+    );
+    client.unfreeze(&owner);
+    client.pause();
+    assert_eq!(
+        client.try_delegated_send_or_hold(&owner, &delegate, &recipient, &10_000_000),
+        Err(Ok(Error::ContractPaused))
+    );
+    client.unpause();
+
+    // Expiry.
+    let expires_at = 1_700_000_000 + 3_600;
+    client.authorize_delegate(
+        &owner,
+        &delegate,
+        &400_000_000,
+        &600_000_000,
+        &expires_at,
+        &soroban_sdk::vec![&env, recipient.clone()],
+    );
+    env.ledger().set_timestamp(expires_at);
+    assert_eq!(
+        client.try_delegated_send_or_hold(&owner, &delegate, &recipient, &10_000_000),
+        Err(Ok(Error::DelegateExpired))
+    );
+}
+
+#[test]
+fn delegated_send_or_hold_respects_owner_daily_cap_and_disabled_threshold() {
+    let (env, _, owner, recipient, guardian, _, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+    let delegate = Address::generate(&env);
+    token.approve(&owner, &contract_id, &2_000_000_000, &100_000);
+
+    // hold_threshold = 0 disables holds: a large delegated send executes directly.
+    client.set_policy(&owner, &0, &500_000_000, &0, &86_400, &Some(guardian));
+    client.authorize_delegate(&owner, &delegate, &0, &0, &0, &soroban_sdk::vec![&env]);
+    assert_eq!(
+        client.delegated_send_or_hold(&owner, &delegate, &recipient, &400_000_000),
+        SendResult::Executed
+    );
+    assert_eq!(client.get_hold_count(), 0);
+
+    // The owner's 50 USDC daily cap still binds a delegate with unlimited caps.
+    assert_eq!(
+        client.try_delegated_send_or_hold(&owner, &delegate, &recipient, &200_000_000),
+        Err(Ok(Error::ExceedsDailyLimit))
+    );
+}
+
 #[test]
 fn authorize_delegate_rejects_unbounded_allowlist() {
     let (env, _, owner, _, _, _, _, contract_id) = setup_env();

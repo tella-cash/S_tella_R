@@ -326,6 +326,22 @@ pub struct DelegatedSendExecuted {
     pub amount: i128,
 }
 
+/// A delegate-initiated transfer at or above the owner's `hold_threshold` was
+/// escrowed instead of sent. The owner can cancel it with `cancel_hold`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DelegatedSendHeld {
+    #[topic]
+    pub owner: Address,
+    #[topic]
+    pub delegate: Address,
+    #[topic]
+    pub to: Address,
+    pub hold_id: u64,
+    pub amount: i128,
+    pub release_at: u64,
+}
+
 fn bump_instance(env: &Env) {
     env.storage()
         .instance()
@@ -1055,88 +1071,7 @@ impl TellaPolicyContract {
         to: Address,
         amount: i128,
     ) -> Result<(), Error> {
-        delegate.require_auth();
-        require_not_paused(&env)?;
-
-        if amount <= 0 {
-            return Err(Error::InvalidAmount);
-        }
-        if Self::is_frozen(env.clone(), owner.clone()) {
-            return Err(Error::AccountFrozen);
-        }
-
-        let delegate_policy: DelegatePolicy = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Delegate(owner.clone(), delegate.clone()))
-            .ok_or(Error::DelegateNotAuthorized)?;
-
-        let now = env.ledger().timestamp();
-        if delegate_policy.expires_at > 0 && now >= delegate_policy.expires_at {
-            return Err(Error::DelegateExpired);
-        }
-
-        if !delegate_policy.allowed_recipients.is_empty()
-            && !delegate_policy.allowed_recipients.contains(&to)
-        {
-            return Err(Error::RecipientNotAllowed);
-        }
-
-        let owner_policy = Self::get_policy(env.clone(), owner.clone());
-        if delegate_policy.max_single > 0 && amount > delegate_policy.max_single {
-            return Err(Error::ExceedsSingleLimit);
-        }
-        if owner_policy.max_single > 0 && amount > owner_policy.max_single {
-            return Err(Error::ExceedsSingleLimit);
-        }
-
-        // Check and update delegate rolling 24h spend window.
-        let del_spend_key = DataKey::DelegateDailySpend(owner.clone(), delegate.clone());
-        let mut del_window: DailySpendWindow = env
-            .storage()
-            .persistent()
-            .get(&del_spend_key)
-            .unwrap_or(DailySpendWindow {
-                window_start: now,
-                spent: 0,
-            });
-        if now.saturating_sub(del_window.window_start) >= DAILY_WINDOW_SECS {
-            del_window.window_start = now;
-            del_window.spent = 0;
-        }
-        let next_del_spent = del_window.spent.checked_add(amount).ok_or(Error::Overflow)?;
-        if delegate_policy.daily_limit > 0 && next_del_spent > delegate_policy.daily_limit {
-            return Err(Error::ExceedsDailyLimit);
-        }
-
-        // Check and update owner global rolling 24h spend window.
-        let owner_spend_key = DataKey::DailySpend(owner.clone());
-        let mut owner_window: DailySpendWindow = env
-            .storage()
-            .persistent()
-            .get(&owner_spend_key)
-            .unwrap_or(DailySpendWindow {
-                window_start: now,
-                spent: 0,
-            });
-        if now.saturating_sub(owner_window.window_start) >= DAILY_WINDOW_SECS {
-            owner_window.window_start = now;
-            owner_window.spent = 0;
-        }
-        let next_owner_spent = owner_window
-            .spent
-            .checked_add(amount)
-            .ok_or(Error::Overflow)?;
-        if owner_policy.daily_limit > 0 && next_owner_spent > owner_policy.daily_limit {
-            return Err(Error::ExceedsDailyLimit);
-        }
-
-        // Effects before external SAC transfer_from.
-        del_window.spent = next_del_spent;
-        owner_window.spent = next_owner_spent;
-        set_persistent(&env, &del_spend_key, &del_window);
-        set_persistent(&env, &owner_spend_key, &owner_window);
-        bump_instance(&env);
+        Self::check_and_record_delegated_spend(&env, &owner, &delegate, &to, amount)?;
 
         let token_id = read_token(&env)?;
         let token_client = token::Client::new(&env, &token_id);
@@ -1151,6 +1086,83 @@ impl TellaPolicyContract {
         }
         .publish(&env);
         Ok(())
+    }
+
+    /// Like `delegated_send`, but a transfer with
+    /// `amount >= owner_policy.hold_threshold` (when the threshold is set) is
+    /// escrowed in this contract via `transfer_from` as a timelocked hold owned
+    /// by `owner`, instead of going straight to `to`. The owner can cancel it at
+    /// any time with `cancel_hold` (funds return to the owner); otherwise anyone
+    /// can `release_hold` it after `hold_duration_secs`.
+    ///
+    /// Enforces exactly the same checks as `delegated_send`: outer-layer
+    /// `delegate.require_auth()`, pause and freeze status, delegate expiry and
+    /// recipient allowlist, and both the delegate's and the owner's single and
+    /// rolling 24h caps. A held amount counts against both daily windows.
+    pub fn delegated_send_or_hold(
+        env: Env,
+        owner: Address,
+        delegate: Address,
+        to: Address,
+        amount: i128,
+    ) -> Result<SendResult, Error> {
+        let (owner_policy, now) =
+            Self::check_and_record_delegated_spend(&env, &owner, &delegate, &to, amount)?;
+
+        let token_id = read_token(&env)?;
+        let token_client = token::Client::new(&env, &token_id);
+        let contract_address = env.current_contract_address();
+
+        if owner_policy.hold_threshold > 0 && amount >= owner_policy.hold_threshold {
+            let hold_id: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::NextHoldId)
+                .unwrap_or(1u64);
+            let next_id = hold_id.checked_add(1).ok_or(Error::Overflow)?;
+            env.storage().instance().set(&DataKey::NextHoldId, &next_id);
+
+            let release_at = now
+                .checked_add(owner_policy.hold_duration_secs)
+                .ok_or(Error::Overflow)?;
+
+            let hold = HeldTransfer {
+                id: hold_id,
+                owner: owner.clone(),
+                to: to.clone(),
+                amount,
+                created_at: now,
+                release_at,
+                status: HoldStatus::Holding,
+            };
+
+            // Effects before external interaction.
+            set_persistent(&env, &DataKey::Hold(hold_id), &hold);
+            token_client.transfer_from(&contract_address, &owner, &contract_address, &amount);
+
+            DelegatedSendHeld {
+                owner,
+                delegate,
+                to,
+                hold_id,
+                amount,
+                release_at,
+            }
+            .publish(&env);
+
+            return Ok(SendResult::Held(hold_id));
+        }
+
+        token_client.transfer_from(&contract_address, &owner, &to, &amount);
+
+        DelegatedSendExecuted {
+            owner,
+            delegate,
+            to,
+            amount,
+        }
+        .publish(&env);
+        Ok(SendResult::Executed)
     }
 
     pub fn get_admin(env: Env) -> Result<Address, Error> {
@@ -1236,6 +1248,110 @@ impl TellaPolicyContract {
     /// Returns the contract protocol version (Protocol 30 v1 = 30).
     pub fn get_version(_env: Env) -> u32 {
         30
+    }
+}
+
+
+impl TellaPolicyContract {
+    /// Shared checks for delegated transfers: delegate auth, pause/freeze,
+    /// delegate expiry and allowlist, delegate and owner single caps, and both
+    /// rolling 24h windows. Records the spend in both windows and returns the
+    /// owner's policy and the current ledger timestamp.
+    fn check_and_record_delegated_spend(
+        env: &Env,
+        owner: &Address,
+        delegate: &Address,
+        to: &Address,
+        amount: i128,
+    ) -> Result<(SpendPolicy, u64), Error> {
+        let env = env.clone();
+        let owner = owner.clone();
+        let delegate = delegate.clone();
+        let to = to.clone();
+        delegate.require_auth();
+        require_not_paused(&env)?;
+
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if Self::is_frozen(env.clone(), owner.clone()) {
+            return Err(Error::AccountFrozen);
+        }
+
+        let delegate_policy: DelegatePolicy = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Delegate(owner.clone(), delegate.clone()))
+            .ok_or(Error::DelegateNotAuthorized)?;
+
+        let now = env.ledger().timestamp();
+        if delegate_policy.expires_at > 0 && now >= delegate_policy.expires_at {
+            return Err(Error::DelegateExpired);
+        }
+
+        if !delegate_policy.allowed_recipients.is_empty()
+            && !delegate_policy.allowed_recipients.contains(&to)
+        {
+            return Err(Error::RecipientNotAllowed);
+        }
+
+        let owner_policy = Self::get_policy(env.clone(), owner.clone());
+        if delegate_policy.max_single > 0 && amount > delegate_policy.max_single {
+            return Err(Error::ExceedsSingleLimit);
+        }
+        if owner_policy.max_single > 0 && amount > owner_policy.max_single {
+            return Err(Error::ExceedsSingleLimit);
+        }
+
+        // Check and update delegate rolling 24h spend window.
+        let del_spend_key = DataKey::DelegateDailySpend(owner.clone(), delegate.clone());
+        let mut del_window: DailySpendWindow = env
+            .storage()
+            .persistent()
+            .get(&del_spend_key)
+            .unwrap_or(DailySpendWindow {
+                window_start: now,
+                spent: 0,
+            });
+        if now.saturating_sub(del_window.window_start) >= DAILY_WINDOW_SECS {
+            del_window.window_start = now;
+            del_window.spent = 0;
+        }
+        let next_del_spent = del_window.spent.checked_add(amount).ok_or(Error::Overflow)?;
+        if delegate_policy.daily_limit > 0 && next_del_spent > delegate_policy.daily_limit {
+            return Err(Error::ExceedsDailyLimit);
+        }
+
+        // Check and update owner global rolling 24h spend window.
+        let owner_spend_key = DataKey::DailySpend(owner.clone());
+        let mut owner_window: DailySpendWindow = env
+            .storage()
+            .persistent()
+            .get(&owner_spend_key)
+            .unwrap_or(DailySpendWindow {
+                window_start: now,
+                spent: 0,
+            });
+        if now.saturating_sub(owner_window.window_start) >= DAILY_WINDOW_SECS {
+            owner_window.window_start = now;
+            owner_window.spent = 0;
+        }
+        let next_owner_spent = owner_window
+            .spent
+            .checked_add(amount)
+            .ok_or(Error::Overflow)?;
+        if owner_policy.daily_limit > 0 && next_owner_spent > owner_policy.daily_limit {
+            return Err(Error::ExceedsDailyLimit);
+        }
+
+        // Effects before external SAC transfer_from.
+        del_window.spent = next_del_spent;
+        owner_window.spent = next_owner_spent;
+        set_persistent(&env, &del_spend_key, &del_window);
+        set_persistent(&env, &owner_spend_key, &owner_window);
+        bump_instance(&env);
+
+        Ok((owner_policy, now))
     }
 }
 

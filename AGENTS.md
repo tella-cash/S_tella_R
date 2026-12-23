@@ -7,7 +7,7 @@
 **Tella Stellar** is a production WhatsApp & Telegram **Stellar Mainnet USDC** wallet with:
 - **Zero-XLM sponsored onboarding** (Fee-Bump + Sponsored Reserves + automatic USDC trustline)
 - **Protocol 30 Soroban smart contracts** (`soroban-sdk 30.0.0`, `wasm32v1-none` ≤ 128 KB, SEP-46/SEP-55 `contractmeta!`):
-  - `contracts/tella-policy` — On-chain spend caps, rolling 24h limits, timelocked large-send escrow, asymmetric guardian panic-freeze, and **CAP-71 bounded delegated agent spending policies** (`authorize_delegate`, `revoke_delegate`, `delegated_send`)
+  - `contracts/tella-policy` — On-chain spend caps, rolling 24h limits, timelocked large-send escrow, asymmetric guardian panic-freeze, and **CAP-71 bounded delegated agent spending policies** (`authorize_delegate`, `revoke_delegate`, `delegated_send`, `delegated_send_or_hold` for owner-cancellable timelocked holds on high-value delegated spends)
   - `contracts/tella-deposit-router` — **Protocol 30 ("Bell") CAP-0084 Muxed-Contract Deposit Router** ("one contract, a million deposit addresses") giving every Telegram/WhatsApp user a deterministic zero-reserve `W...` deposit address
 - **WebAuthn Passkey (CAP-0051) + PIN confirmation** and **Varial (Freighter) / MetaMask Stellar** wallet kit adapter on `/demo`
 - **Live Mainnet infra**: Next.js 16 on Vercel (`https://s-tella-r.vercel.app`), Telegram bot (`@TellaStellarBot`), Fly.io dual-stream indexer (`workers/stellar-stream-worker.ts`), and Supabase Postgres

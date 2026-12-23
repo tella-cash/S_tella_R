@@ -23,6 +23,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `batch_cancel_expired_holds` refunds up to 10 of them atomically, even while
   frozen or paused. Owners are now limited to 100 active holds at once.
   Requires a contract upgrade to take effect on deployed instances.
+- `delegated_send_or_hold` on `contracts/tella-policy`: a delegated transfer at
+  or above the owner's `hold_threshold` is escrowed through `transfer_from` as
+  an owner-cancellable timelocked hold (`DelegatedSendHeld` event) instead of
+  being sent, with the same delegate and owner checks as `delegated_send`.
 - A refused send now says whether the wallet is still activating or not yet
   set up, and what to do about it.
 - `/status` chat command: network, linked Telegram username, truncated
