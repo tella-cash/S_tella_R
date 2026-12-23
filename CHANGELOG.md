@@ -60,6 +60,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- The stream worker's RPC pollers back off after a failed poll (2s, 4s, 8s … up to 60s, plus
+  random jitter) instead of retrying at the fixed poll interval, and drop back to the normal
+  interval after the next healthy poll. Retry logs carry the attempt, the delay and the RPC host only.
 - **Migrated from Circle's "Arc" chain to Stellar.** The
   `@circle-fin/developer-controlled-wallets` SDK has no Stellar support at
   all (no entry in its blockchain enum, no Stellar account model), so this

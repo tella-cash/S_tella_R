@@ -18,7 +18,7 @@ import http from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Horizon } from "@stellar/stellar-sdk";
-import { horizonUrl, usdcAsset } from "@/lib/wallet/network";
+import { horizonUrl, stellarRpcUrl, usdcAsset } from "@/lib/wallet/network";
 import { getPolicyContractId } from "@/lib/wallet/policy-contract";
 import {
   pollContractEvents,
@@ -217,6 +217,59 @@ export function createHealthServer(
   });
 }
 
+export const RETRY_BACKOFF_BASE_MS = 2_000;
+export const RETRY_BACKOFF_MAX_MS = 60_000;
+/** Jitter adds up to this fraction of the delay, so workers that failed together retry apart. */
+export const RETRY_BACKOFF_JITTER_RATIO = 0.25;
+
+/**
+ * Capped exponential backoff with jitter for the RPC pollers (#118):
+ * failure 1 waits ~2s, then ~4s, ~8s, … up to 60s, each plus a random
+ * 0–25% on top. `random` is injectable for tests.
+ */
+export function retryBackoffDelayMs(
+  attempt: number,
+  opts: { baseMs?: number; maxMs?: number; random?: () => number } = {},
+): number {
+  const baseMs = opts.baseMs ?? RETRY_BACKOFF_BASE_MS;
+  const maxMs = opts.maxMs ?? RETRY_BACKOFF_MAX_MS;
+  const random = opts.random ?? Math.random;
+  const n = Math.max(1, Math.floor(attempt));
+  // 2 ** 30 is already far past any cap; stop there so the number never overflows.
+  const delay = Math.min(maxMs, baseMs * 2 ** Math.min(n - 1, 30));
+  const r = Math.min(Math.max(random(), 0), 1);
+  return Math.round(delay + delay * RETRY_BACKOFF_JITTER_RATIO * r);
+}
+
+/**
+ * Counts consecutive failures. `onFailure()` returns how long to wait before
+ * the next try; `onSuccess()` drops straight back to the normal poll interval.
+ */
+export function createRetryBackoff(opts?: Parameters<typeof retryBackoffDelayMs>[1]) {
+  let failures = 0;
+  return {
+    onFailure(): { attempt: number; delayMs: number } {
+      failures += 1;
+      return { attempt: failures, delayMs: retryBackoffDelayMs(failures, opts) };
+    },
+    onSuccess(): void {
+      failures = 0;
+    },
+    get failures(): number {
+      return failures;
+    },
+  };
+}
+
+/** The RPC host only (no path, query or credentials), and never throws inside an error handler. */
+function rpcHostForLogs(): string {
+  try {
+    return redactUrl(stellarRpcUrl());
+  } catch {
+    return "unset";
+  }
+}
+
 export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) {
     return Promise.resolve();
@@ -336,6 +389,8 @@ async function runRpcEventPoller(
     pollMs: config.rpcPollIntervalMs,
   });
 
+  const backoff = createRetryBackoff();
+  let waitMs = config.rpcPollIntervalMs;
   while (!signal.aborted) {
     try {
       const batch = await pollContractEvents({
@@ -374,15 +429,22 @@ async function runRpcEventPoller(
       }
 
       healthState.lastRpcPollSuccessAt = Date.now();
+      backoff.onSuccess();
+      waitMs = config.rpcPollIntervalMs;
     } catch (err) {
       healthState.lastRpcPollErrorAt = Date.now();
+      const { attempt, delayMs } = backoff.onFailure();
+      waitMs = delayMs;
       console.error("[stellar-stream-worker] RPC poll error", {
+        rpc: rpcHostForLogs(),
         error: sanitizeRpcError(err),
+        attempt,
+        retryInMs: delayMs,
       });
     }
 
     if (!signal.aborted) {
-      await abortableSleep(config.rpcPollIntervalMs, signal);
+      await abortableSleep(waitMs, signal);
     }
   }
 }
@@ -401,6 +463,8 @@ async function runDepositRouterPoller(
     pollMs: config.rpcPollIntervalMs,
   });
 
+  const backoff = createRetryBackoff();
+  let waitMs = config.rpcPollIntervalMs;
   while (!signal.aborted) {
     try {
       const batch = await pollContractEvents({
@@ -420,14 +484,21 @@ async function runDepositRouterPoller(
       } else {
         nextLedger = batch.latestLedger + 1;
       }
+      backoff.onSuccess();
+      waitMs = config.rpcPollIntervalMs;
     } catch (err) {
+      const { attempt, delayMs } = backoff.onFailure();
+      waitMs = delayMs;
       console.error("[stellar-stream-worker] router RPC poll error", {
+        rpc: rpcHostForLogs(),
         error: sanitizeRpcError(err),
+        attempt,
+        retryInMs: delayMs,
       });
     }
 
     if (!signal.aborted) {
-      await abortableSleep(config.rpcPollIntervalMs, signal);
+      await abortableSleep(waitMs, signal);
     }
   }
 }

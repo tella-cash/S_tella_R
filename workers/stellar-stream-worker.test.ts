@@ -6,8 +6,11 @@
 import type { AddressInfo } from "node:net";
 import {
   DEFAULT_HEALTH_PORT,
+  RETRY_BACKOFF_MAX_MS,
   RPC_POLL_STALE_THRESHOLD_MS,
   abortableSleep,
+  createRetryBackoff,
+  retryBackoffDelayMs,
   createHealthServer,
   createShutdownController,
   createWorkerHealthState,
@@ -309,6 +312,54 @@ const CHECKS: Check[] = [
         state.shuttingDown === true &&
         postShutdown.body.horizonStreamState === "closed" &&
         server.listening === false
+      );
+    },
+  ],
+  [
+    "backoff without jitter doubles 2s → 4s → 8s and caps at 60s",
+    () => {
+      const noJitter = { random: () => 0 };
+      const seq = [1, 2, 3, 4, 5, 6, 7, 20].map((n) => retryBackoffDelayMs(n, noJitter));
+      return JSON.stringify(seq) === JSON.stringify([2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000]);
+    },
+  ],
+  [
+    "jitter only adds, by at most 25% of the delay",
+    () =>
+      [1, 3, 10].every((n) => {
+        const low = retryBackoffDelayMs(n, { random: () => 0 });
+        const high = retryBackoffDelayMs(n, { random: () => 0.9999 });
+        const mid = retryBackoffDelayMs(n, { random: () => 0.5 });
+        return low < mid && mid < high && high <= Math.round(low * 1.25);
+      }),
+  ],
+  [
+    "real Math.random jitter stays within [delay, 1.25 × delay]",
+    () =>
+      Array.from({ length: 200 }, () => retryBackoffDelayMs(4)).every(
+        (d) => d >= 16_000 && d <= 20_000,
+      ),
+  ],
+  [
+    "huge attempt counts and bad random values never overflow or go below base",
+    () =>
+      retryBackoffDelayMs(10_000, { random: () => 0 }) === RETRY_BACKOFF_MAX_MS &&
+      retryBackoffDelayMs(0, { random: () => 0 }) === 2000 &&
+      retryBackoffDelayMs(-3, { random: () => 0 }) === 2000 &&
+      retryBackoffDelayMs(1, { random: () => 5 }) === 2500 &&
+      retryBackoffDelayMs(1, { random: () => -1 }) === 2000,
+  ],
+  [
+    "a healthy poll resets the backoff to the base interval immediately",
+    () => {
+      const b = createRetryBackoff({ random: () => 0 });
+      const first = [b.onFailure(), b.onFailure(), b.onFailure()].map((f) => f.delayMs);
+      b.onSuccess();
+      const afterReset = b.onFailure();
+      return (
+        JSON.stringify(first) === JSON.stringify([2000, 4000, 8000]) &&
+        afterReset.attempt === 1 &&
+        afterReset.delayMs === 2000
       );
     },
   ],
