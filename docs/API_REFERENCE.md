@@ -178,6 +178,16 @@ Powers the `/demo` Protocol 30 interactive sandbox. Derives a deterministic CAP-
 }
 ```
 
+**Setting a Testnet policy from a browser wallet** takes two calls to the same endpoint. The server never holds a key.
+
+1. `{ "action": "prepare_set_policy", "walletAddress": "G...", "maxSingleUsdc": "50", "dailyLimitUsdc": "200", "holdThresholdUsdc": "100", "holdDurationSecs": "86400" }` returns `{ "ok": true, "xdr": "<unsigned XDR>", "networkPassphrase": "...", "contractId": "C..." }`. The transaction is simulated and assembled with Testnet RPC `prepareTransaction`, and sets no guardian.
+2. `{ "action": "submit_set_policy", "signedXdr": "<signed XDR>" }` submits it and returns `{ "ok": true, "txHash": "...", "confirmed": true, "explorerTxUrl": "..." }`. `confirmed` is `false` when the ledger had not included it within 20 seconds.
+
+Only a signed Testnet transaction with a single `set_policy` call on the demo policy contract, whose owner is the transaction source, is accepted.
+
+- `400 Bad Request` — invalid policy values, an account that doesn't exist on Testnet, or any other transaction.
+- `502 Bad Gateway` — Testnet rejected the transaction or it failed on-chain (`txHash` is included).
+
 ---
 
 ## 2. Messaging Webhooks

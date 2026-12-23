@@ -15,6 +15,12 @@ import {
 import testnetManifest from "@/.deployments/testnet.json";
 import { buildUserMuxedDeposit } from "@/lib/wallet/muxed-deposit";
 import { verifyRouter } from "@/lib/wallet/router-verify";
+import {
+  buildDemoSetPolicyTx,
+  parseDemoSetPolicyInput,
+  parseSignedDemoSetPolicy,
+  testnetTxUrl,
+} from "@/lib/wallet/demo-set-policy";
 
 export const dynamic = "force-dynamic";
 
@@ -80,6 +86,8 @@ interface TestnetManifestShape {
  * 3. When `provisionDemoAccount: true` is passed (Seedless Passkey mode),
  *    creates an ephemeral Testnet account and funds it live via Stellar
  *    Friendbot — returning a verifiable Testnet tx hash & Stellar Expert link.
+ * 4. `prepare_set_policy` / `submit_set_policy` build an unsigned `set_policy`
+ *    transaction for a connected wallet and submit it once the wallet signed it.
  *
  * `action: "verify_router"` is the one mode that accepts `network: "PUBLIC"`:
  * a read-only check of the deployed router on either network. Every other
@@ -133,6 +141,11 @@ export async function POST(request: Request) {
       walletAddress?: string;
       passkeyCredentialId?: string;
       provisionDemoAccount?: boolean;
+      maxSingleUsdc?: string | number;
+      dailyLimitUsdc?: string | number;
+      holdThresholdUsdc?: string | number;
+      holdDurationSecs?: string | number;
+      signedXdr?: string;
     };
 
     const network = body.network ?? "TESTNET";
@@ -157,6 +170,81 @@ export async function POST(request: Request) {
       depositRouterDeployTxHash?: string;
       depositRouterSmokeTxHash?: string;
     };
+
+    // #102, step 1: the unsigned set_policy transaction for the connected
+    // wallet, simulated and assembled by Testnet RPC prepareTransaction.
+    if (body.action === "prepare_set_policy") {
+      const parsed = parseDemoSetPolicyInput(body);
+      if (!parsed.ok) {
+        return NextResponse.json({ ok: false, error: parsed.error }, { status: 400 });
+      }
+      const server = new rpc.Server(TESTNET_RPC_URL);
+      let account;
+      try {
+        account = await server.getAccount(parsed.value.owner);
+      } catch (err) {
+        // Only "not found" means unfunded; an RPC outage is a server error.
+        if (!(err instanceof Error && /account not found/i.test(err.message))) throw err;
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              "That account doesn't exist on Testnet yet. Fund it with Friendbot (https://friendbot.stellar.org) and try again.",
+          },
+          { status: 400 },
+        );
+      }
+      const prepared = await server.prepareTransaction(
+        buildDemoSetPolicyTx(account, manifest.contractId, parsed.value),
+      );
+      return NextResponse.json({
+        ok: true,
+        xdr: prepared.toXDR(),
+        networkPassphrase: Networks.TESTNET,
+        contractId: manifest.contractId,
+      });
+    }
+
+    // #102, step 2: submit the wallet-signed envelope, only if it is that one
+    // set_policy call, and wait briefly for the ledger to include it.
+    if (body.action === "submit_set_policy") {
+      const parsed = parseSignedDemoSetPolicy(
+        typeof body.signedXdr === "string" ? body.signedXdr : "",
+        manifest.contractId,
+      );
+      if (!parsed.ok) {
+        return NextResponse.json({ ok: false, error: parsed.error }, { status: 400 });
+      }
+      const server = new rpc.Server(TESTNET_RPC_URL);
+      const sent = await server.sendTransaction(parsed.value);
+      if (sent.status === "ERROR" || sent.status === "TRY_AGAIN_LATER") {
+        return NextResponse.json(
+          { ok: false, error: `Testnet rejected the transaction (${sent.status}).`, txHash: sent.hash },
+          { status: 502 },
+        );
+      }
+      const deadline = Date.now() + 20_000;
+      let status: string = sent.status;
+      while (Date.now() < deadline) {
+        const got = await server.getTransaction(sent.hash);
+        status = got.status;
+        if (got.status !== rpc.Api.GetTransactionStatus.NOT_FOUND) break;
+        await new Promise((r) => setTimeout(r, 1_000));
+      }
+      const confirmed = status === rpc.Api.GetTransactionStatus.SUCCESS;
+      if (status === rpc.Api.GetTransactionStatus.FAILED) {
+        return NextResponse.json(
+          { ok: false, error: "set_policy failed on Testnet.", txHash: sent.hash, explorerTxUrl: testnetTxUrl(sent.hash) },
+          { status: 502 },
+        );
+      }
+      return NextResponse.json({
+        ok: true,
+        txHash: sent.hash,
+        confirmed,
+        explorerTxUrl: testnetTxUrl(sent.hash),
+      });
+    }
 
     if (body.action === "simulate_policy") {
       const address = (body.address || "").trim();

@@ -49,6 +49,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `/demo` shows a scannable QR code next to the generated CAP-0084 `W...`
   deposit address. It is generated in the browser (`qrcode`), with no external
   requests, and carries the full address as its accessible label.
+- `/demo` can set a real Testnet `tella-policy` spend policy from a connected
+  Varial, MetaMask Stellar or LOBSTR wallet: the server prepares `set_policy`,
+  the wallet signs it, and the page links the transaction on Stellar Expert.
 - `signTransactionXdr(walletId, xdr, networkPassphrase)` in `lib/wallet/wallets-kit.ts`
   signs with Varial (Freighter), MetaMask Stellar Snap or LOBSTR, normalises
   their response shapes, and reports a declined signature as a friendly
