@@ -303,3 +303,175 @@ export async function createPasskeyCredential(handle: string): Promise<{
     attestationMode: "simulated-p256",
   };
 }
+
+// ---------------------------------------------------------------------------
+// Transaction signing (#101)
+// ---------------------------------------------------------------------------
+
+export const TESTNET_PASSPHRASE = "Test SDF Network ; September 2015";
+export const PUBLIC_PASSPHRASE = "Public Global Stellar Network ; September 2015";
+
+export type WalletSignErrorCode = "rejected" | "unavailable" | "unsupported" | "failed";
+
+/**
+ * Every signing failure, normalised. `message` is written for the person at
+ * the browser; `cause` keeps the wallet's own error for logs.
+ */
+export class WalletSignError extends Error {
+  readonly code: WalletSignErrorCode;
+  readonly walletId: StellarWalletId;
+
+  constructor(walletId: StellarWalletId, code: WalletSignErrorCode, message: string, cause?: unknown) {
+    super(message);
+    this.name = "WalletSignError";
+    this.code = code;
+    this.walletId = walletId;
+    if (cause !== undefined) (this as { cause?: unknown }).cause = cause;
+  }
+}
+
+const WALLET_NAMES: Record<StellarWalletId, string> = {
+  varial: "Varial (Freighter)",
+  "metamask-stellar": "MetaMask Stellar",
+  lobstr: "LOBSTR Signer",
+  "passkey-demo": "Seedless Passkey",
+};
+
+/**
+ * The signed XDR from any wallet's response shape: Varial v2's
+ * `{ signedTxXdr }` (with or without `error`), the legacy bare string, and
+ * the snap's `{ signedTxXdr }` / `{ signedXdr }` / `{ xdr }` variants.
+ * Throws on an `error` field or when no non-empty string can be found.
+ */
+export function normalizeSignedXdr(response: unknown): string {
+  if (typeof response === "string") {
+    const value = response.trim();
+    if (value) return value;
+    throw new Error("Wallet returned an empty signed transaction.");
+  }
+  if (response && typeof response === "object") {
+    const r = response as Record<string, unknown>;
+    if (typeof r.error === "string" && r.error.trim()) throw new Error(r.error);
+    if (r.error && typeof r.error === "object") {
+      const message = (r.error as { message?: unknown }).message;
+      throw new Error(typeof message === "string" ? message : "Wallet reported an error.");
+    }
+    for (const key of ["signedTxXdr", "signedXdr", "signedTransaction", "xdr"]) {
+      const value = r[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+  }
+  throw new Error("Wallet did not return a signed transaction.");
+}
+
+/**
+ * Did the person decline? EIP-1193 code 4001 (MetaMask), Freighter/Varial's
+ * "User declined" family, and LOBSTR's "rejected"/"cancelled" strings.
+ */
+export function isUserRejection(err: unknown): boolean {
+  if (err && typeof err === "object") {
+    const code = (err as { code?: unknown }).code;
+    if (code === 4001 || code === "ACTION_REJECTED" || code === -4) return true;
+  }
+  const message = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return /\b(user\s+(declined|rejected|denied|cancel+ed)|rejected by (the )?user|request rejected|declined|cancel+ed)\b/i.test(
+    message,
+  );
+}
+
+/** Turns any wallet failure into a WalletSignError with a friendly message. */
+export function toWalletSignError(walletId: StellarWalletId, err: unknown): WalletSignError {
+  if (err instanceof WalletSignError) return err;
+  const name = WALLET_NAMES[walletId];
+  if (isUserRejection(err)) {
+    return new WalletSignError(
+      walletId,
+      "rejected",
+      `You declined the signature in ${name}. Nothing was submitted — try again when you're ready.`,
+      err,
+    );
+  }
+  const detail = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return new WalletSignError(
+    walletId,
+    "failed",
+    `${name} couldn't sign this transaction${detail ? `: ${detail}` : "."}`,
+    err,
+  );
+}
+
+function snapNetwork(networkPassphrase: string): "testnet" | "mainnet" {
+  return networkPassphrase === PUBLIC_PASSPHRASE ? "mainnet" : "testnet";
+}
+
+/**
+ * Signs a transaction envelope with the chosen browser wallet and returns the
+ * signed XDR (base64). Never submits anything.
+ *
+ * Errors are always a WalletSignError: `rejected` when the person declined,
+ * `unavailable` when the wallet is not installed, `unsupported` for wallets
+ * that cannot sign arbitrary XDR (the passkey demo), `failed` otherwise.
+ */
+export async function signTransactionXdr(
+  walletId: StellarWalletId,
+  xdr: string,
+  networkPassphrase: string,
+  opts: { address?: string } = {},
+): Promise<string> {
+  const envelope = xdr.trim();
+  if (!envelope) {
+    throw new WalletSignError(walletId, "failed", "There is no transaction to sign.");
+  }
+  if (!networkPassphrase.trim()) {
+    throw new WalletSignError(walletId, "failed", "Missing network passphrase for signing.");
+  }
+  const name = WALLET_NAMES[walletId];
+
+  try {
+    switch (walletId) {
+      case "varial": {
+        const api = getVarialApi();
+        if (!api?.signTransaction) {
+          throw new WalletSignError(walletId, "unavailable", `${name} isn't available in this browser.`);
+        }
+        const res = await api.signTransaction(envelope, {
+          networkPassphrase,
+          ...(opts.address ? { address: opts.address } : {}),
+        });
+        return normalizeSignedXdr(res);
+      }
+      case "metamask-stellar": {
+        const win = getWin();
+        if (!win?.ethereum) {
+          throw new WalletSignError(walletId, "unavailable", `${name} isn't available in this browser.`);
+        }
+        const res = await win.ethereum.request({
+          method: "wallet_invokeSnap",
+          params: {
+            snapId: METAMASK_STELLAR_SNAP_ID,
+            request: {
+              method: "signTransaction",
+              params: { transaction: envelope, network: snapNetwork(networkPassphrase) },
+            },
+          },
+        });
+        return normalizeSignedXdr(res);
+      }
+      case "lobstr": {
+        const win = getWin();
+        if (!win?.lobstrSigner?.signTransaction) {
+          throw new WalletSignError(walletId, "unavailable", `${name} isn't available in this browser.`);
+        }
+        return normalizeSignedXdr(await win.lobstrSigner.signTransaction(envelope));
+      }
+      case "passkey-demo":
+        throw new WalletSignError(
+          walletId,
+          "unsupported",
+          "The seedless passkey demo can't sign arbitrary transactions. Connect Varial, MetaMask Stellar or LOBSTR.",
+        );
+    }
+  } catch (err) {
+    throw toWalletSignError(walletId, err);
+  }
+}
