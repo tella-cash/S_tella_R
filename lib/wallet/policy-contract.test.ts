@@ -3,13 +3,33 @@
  * Run with `pnpm test`. Exits non-zero on any failure.
  */
 
-import { scValToNative } from "@stellar/stellar-sdk";
+import {
+  Account,
+  Keypair,
+  nativeToScVal,
+  rpc,
+  scValToNative,
+  xdr,
+  type Operation,
+  type Transaction,
+} from "@stellar/stellar-sdk";
+import { randomBytes } from "node:crypto";
 import {
   buildPolicyFreezeCall,
   buildPolicyUnfreezeCall,
   getPolicyContractId,
+  invokePolicyAddBeneficiary,
+  invokePolicyRemoveBeneficiary,
+  invokePolicySetStrictAllowlist,
+  isHoldNotActive,
+  parseSendOrHoldOutcome,
+  readOnChainIsBeneficiary,
+  PolicyContractRejectedError,
+  submitPolicyContractCall,
   usdcToStroops,
+  type PolicyRpc,
 } from "./policy-contract";
+import { encryptSecretKey } from "./secret-envelope";
 import { stellarRpcUrl, usdcSacAddress } from "./network";
 
 const SAMPLE_CONTRACT =
@@ -179,23 +199,175 @@ const CHECKS: Check[] = [
   ],
 ];
 
-let passed = 0;
-const failures: string[] = [];
-
-for (const [name, fn] of CHECKS) {
-  let ok = false;
-  try {
-    ok = fn();
-  } catch (err) {
-    failures.push(`  ✗ ${name} threw: ${(err as Error).message}`);
-    continue;
+/** How submitPolicyContractCall ends for a given fake RPC behaviour. */
+async function submitWith(
+  behaviour: Partial<Record<keyof PolicyRpc, () => unknown>>,
+): Promise<"ok" | "rejected" | "unknown"> {
+  const keypair = Keypair.random();
+  const server = {
+    getAccount: async () => new Account(keypair.publicKey(), "1"),
+    prepareTransaction: async (tx: unknown) => tx,
+    sendTransaction: async () => ({ status: "PENDING", hash: "abc" }),
+    pollTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS }),
+  } as Record<string, (arg?: unknown) => Promise<unknown>>;
+  for (const [name, fn] of Object.entries(behaviour)) {
+    server[name] = async () => fn!();
   }
-  if (ok) passed++;
-  else failures.push(`  ✗ ${name}`);
+
+  try {
+    await submitPolicyContractCall({
+      signerAddress: keypair.publicKey(),
+      secretCiphertext: encryptSecretKey(keypair.secret()),
+      method: "send_or_hold",
+      args: [],
+      server: server as unknown as PolicyRpc,
+    });
+    return "ok";
+  } catch (err) {
+    return err instanceof PolicyContractRejectedError ? "rejected" : "unknown";
+  }
 }
 
-console.log(`policy-contract: ${passed}/${CHECKS.length} passed`);
-if (failures.length) {
-  console.error("\nFailures:\n" + failures.join("\n"));
-  process.exit(1);
+const fail = () => {
+  throw new Error("boom");
+};
+
+const SUBMIT_CASES: Array<[string, Parameters<typeof submitWith>[0], string]> = [
+  ["a successful call resolves", {}, "ok"],
+  ["a failed simulation is definite", { prepareTransaction: fail }, "rejected"],
+  ["an unreachable RPC before submission is definite", { getAccount: fail }, "rejected"],
+  ["sendTransaction ERROR is definite", { sendTransaction: () => ({ status: "ERROR", hash: "abc" }) }, "rejected"],
+  ["an on-chain FAILED is definite", { pollTransaction: () => ({ status: rpc.Api.GetTransactionStatus.FAILED }) }, "rejected"],
+  ["a lost send response is ambiguous", { sendTransaction: fail }, "unknown"],
+  ["a lost poll response is ambiguous", { pollTransaction: fail }, "unknown"],
+  ["NOT_FOUND after polling is ambiguous", { pollTransaction: () => ({ status: rpc.Api.GetTransactionStatus.NOT_FOUND }) }, "unknown"],
+];
+
+type Invocation = { method: string; args: unknown[] };
+
+/** The contract function and decoded arguments of a built transaction. */
+function invocationOf(tx: unknown): Invocation {
+  const op = (tx as Transaction).operations[0] as Operation.InvokeHostFunction;
+  if (op.func.type !== "hostFunctionTypeInvokeContract") {
+    throw new Error(`Not a contract invocation: ${op.func.type}`);
+  }
+  const call = op.func.invokeContract;
+  return {
+    method: String(call.functionName),
+    args: call.args.map((arg) => scValToNative(arg)),
+  };
 }
+
+/** Run each beneficiary helper against a fake RPC and compare what it sent. */
+async function beneficiaryCases(): Promise<Array<[string, boolean]>> {
+  const owner = Keypair.random();
+  const beneficiary = Keypair.random().publicKey();
+  const secretCiphertext = encryptSecretKey(owner.secret());
+  const ownerAddress = owner.publicKey();
+  let sent: Invocation | null = null;
+  const server = {
+    getAccount: async () => new Account(ownerAddress, "1"),
+    prepareTransaction: async (tx: unknown) => {
+      sent = invocationOf(tx);
+      return tx;
+    },
+    sendTransaction: async () => ({ status: "PENDING", hash: "abc" }),
+    pollTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS }),
+    simulateTransaction: async (tx: unknown) => {
+      sent = invocationOf(tx);
+      return { transactionData: {}, result: { retval: nativeToScVal(true) } };
+    },
+  } as unknown as PolicyRpc & Pick<rpc.Server, "simulateTransaction">;
+
+  const matches = (method: string, args: unknown[]) =>
+    JSON.stringify(sent) === JSON.stringify({ method, args });
+  const common = { ownerAddress, secretCiphertext, server };
+
+  await invokePolicyAddBeneficiary({ ...common, beneficiaryAddress: beneficiary });
+  const added = matches("add_beneficiary", [ownerAddress, beneficiary]);
+  await invokePolicyRemoveBeneficiary({ ...common, beneficiaryAddress: beneficiary });
+  const removed = matches("remove_beneficiary", [ownerAddress, beneficiary]);
+  await invokePolicySetStrictAllowlist({ ...common, enabled: true });
+  const strict = matches("set_strict_allowlist", [ownerAddress, true]);
+  const read = await readOnChainIsBeneficiary(ownerAddress, beneficiary, server);
+  const queried = matches("is_beneficiary", [ownerAddress, beneficiary]);
+
+  return [
+    ["add_beneficiary passes owner and beneficiary", added],
+    ["remove_beneficiary passes owner and beneficiary", removed],
+    ["set_strict_allowlist passes owner and a bool", strict],
+    ["is_beneficiary is simulated and decoded", queried && read === true],
+  ];
+}
+
+/** The ScVal shape a Soroban tuple enum variant is returned as. */
+function enumVal(tag: string, ...values: xdr.ScVal[]): unknown {
+  return scValToNative(xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(tag), ...values]));
+}
+
+CHECKS.push(
+  [
+    "decodes SendResult::Executed",
+    () => parseSendOrHoldOutcome(enumVal("Executed")).kind === "executed",
+  ],
+  [
+    "decodes SendResult::Held(id)",
+    () => {
+      const result = parseSendOrHoldOutcome(
+        enumVal("Held", nativeToScVal(BigInt(42), { type: "u64" })),
+      );
+      return result.kind === "held" && result.holdId === BigInt(42);
+    },
+  ],
+  ["refuses an unknown result shape", () => throws(() => parseSendOrHoldOutcome("Executed"))],
+  [
+    "recognises an already settled hold",
+    () =>
+      isHoldNotActive(new PolicyContractRejectedError("HostError: Error(Contract, #9)")) &&
+      !isHoldNotActive(new PolicyContractRejectedError("HostError: Error(Contract, #10)")) &&
+      !isHoldNotActive(new Error("Error(Contract, #9)")),
+  ],
+);
+
+async function main() {
+  let passed = 0;
+  const failures: string[] = [];
+
+  for (const [name, fn] of CHECKS) {
+    let ok = false;
+    try {
+      ok = fn();
+    } catch (err) {
+      failures.push(`  ✗ ${name} threw: ${(err as Error).message}`);
+      continue;
+    }
+    if (ok) passed++;
+    else failures.push(`  ✗ ${name}`);
+  }
+
+  process.env.STELLAR_NETWORK = "TESTNET";
+  delete process.env.STELLAR_POLICY_CONTRACT_ID;
+  process.env.STELLAR_WALLET_MASTER_KEY_V1 = randomBytes(32).toString("base64");
+  for (const [name, behaviour, expected] of SUBMIT_CASES) {
+    const actual = await submitWith(behaviour);
+    if (actual === expected) passed++;
+    else failures.push(`  ✗ ${name}: got ${actual}, expected ${expected}`);
+  }
+
+  for (const [name, ok] of await beneficiaryCases()) {
+    if (ok) passed++;
+    else failures.push(`  ✗ ${name}`);
+  }
+
+  const total = passed + failures.length;
+  console.log(`policy-contract: ${passed}/${total} passed`);
+  if (failures.length) {
+    console.error("\nFailures:\n" + failures.join("\n"));
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

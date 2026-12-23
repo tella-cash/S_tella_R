@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import type { ReturnTarget } from "@/lib/messaging/return-link";
 import { ExpiredCard } from "./expired-card";
+import { receiptPath, shareReceipt, type ShareOutcome } from "@/lib/confirm/receipt-share";
 import {
   startRegistration,
   startAuthentication,
@@ -22,7 +23,7 @@ type Stage =
   | { kind: "choose" }
   | { kind: "pin"; mode: "setup" | "verify" }
   | { kind: "working"; label: string; phase: "auth" | "sending" }
-  | { kind: "success"; reference: string }
+  | { kind: "success"; txHash: string; explorerUrl: string | null }
   /**
    * Authorized, above the hold threshold, executing in 24 hours.
    *
@@ -46,7 +47,7 @@ type Stage =
  * different message" — it does now.
  */
 type ConfirmOutcome =
-  | { kind: "sent"; reference: string }
+  | { kind: "sent"; txHash: string; explorerUrl: string | null }
   | { kind: "queued"; message: string };
 
 const EASE = [0.16, 1, 0.3, 1] as const;
@@ -70,7 +71,7 @@ function useWebAuthnReady(): boolean {
  * The interactive surface of the confirmation page. Biometric (WebAuthn /
  * synced passkeys) is the primary path, with a PIN fallback for devices or
  * browsers that can't do WebAuthn. Every path ends in the same place: the
- * verify route executes the send, DMs the receipt, and we bounce the user
+ * verify route executes the send, DMs the receipt, and the page offers the way
  * back to the chat they started in — see lib/messaging/return-link.ts.
  */
 export function ConfirmClient({
@@ -288,7 +289,8 @@ export function ConfirmClient({
 
             {effectiveStage.kind === "success" && (
               <SuccessView
-                reference={effectiveStage.reference}
+                txHash={effectiveStage.txHash}
+                explorerUrl={effectiveStage.explorerUrl}
                 returnTo={returnTo}
               />
             )}
@@ -574,28 +576,25 @@ function WorkingView({
 }
 
 function SuccessView({
-  reference,
+  txHash,
+  explorerUrl,
   returnTo,
 }: {
-  reference: string;
+  txHash: string;
+  explorerUrl: string | null;
   returnTo: ReturnTarget;
 }) {
+  // No automatic redirect: this card has a transaction link and a receipt to
+  // share, and bouncing away takes both out of reach. The receipt is also
+  // already in the chat.
   const { url, label } = returnTo;
+  const receipt = receiptPath(txHash);
+  const [shared, setShared] = useState<ShareOutcome | null>(null);
 
-  // Bounce back to the chat this send was started from — not to WhatsApp by
-  // default, which used to throw a Telegram sender into a different app
-  // entirely, away from the receipt that was about to arrive.
-  //
-  // Only when there is somewhere to go: a channel with no configured deep
-  // link leaves the user on this page, which tells them the send succeeded,
-  // rather than navigating them to a URL that opens nothing.
-  useEffect(() => {
-    if (!url) return;
-    const t = window.setTimeout(() => {
-      window.location.href = url;
-    }, 1600);
-    return () => window.clearTimeout(t);
-  }, [url]);
+  async function share() {
+    if (!receipt) return;
+    setShared(await shareReceipt(new URL(receipt, window.location.origin).href, navigator));
+  }
 
   return (
     <div className="py-2 text-center">
@@ -610,18 +609,37 @@ function SuccessView({
       <p className="mt-6 font-display text-3xl text-ink-900">Sent</p>
       <p className="mt-1 text-sm text-ink-500">
         Reference{" "}
-        <code className="font-mono text-ink-700">{reference}</code>
+        <code className="font-mono text-ink-700">{txHash.slice(0, 8)}</code>
       </p>
-      {url && (
-        <div className="mt-6 flex items-center justify-center gap-2 text-xs text-ink-400">
-          <Spinner small />
-          Taking you back to {label}…
+      {explorerUrl && (
+        <a
+          href={explorerUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="mt-3 inline-block text-sm font-medium text-accent-600 underline underline-offset-4"
+        >
+          View on Stellar Expert
+        </a>
+      )}
+      {receipt && (
+        <div className="mt-4 flex items-center justify-center gap-4 text-sm font-medium text-ink-500">
+          <a href={receipt} target="_blank" rel="noopener noreferrer" className="hover:text-ink-900">
+            Open receipt
+          </a>
+          <button type="button" onClick={share} className="hover:text-ink-900">
+            Share receipt
+          </button>
         </div>
       )}
+      <p role="status" className="mt-2 text-xs text-ink-400">
+        {shared === "copied" && "Receipt link copied."}
+        {shared === "unavailable" &&
+          "Sharing isn't available in this browser. Open the receipt and copy its address."}
+      </p>
       {url && (
         <a
           href={url}
-          className="mt-5 inline-flex items-center justify-center gap-2 rounded-2xl bg-ink-900 px-6 py-3 text-sm font-medium text-surface-50 transition-transform active:scale-[0.98]"
+          className="mt-4 inline-flex items-center justify-center gap-2 rounded-2xl bg-ink-900 px-6 py-3 text-sm font-medium text-surface-50 transition-transform active:scale-[0.98]"
         >
           Back to {label}
           <ArrowIcon className="h-4 w-4" />
@@ -642,10 +660,8 @@ function SuccessView({
  * a user who reads that and checks their balance finds it unchanged, which is
  * the moment they stop trusting the receipt.
  *
- * No auto-redirect either, unlike SuccessView. That one bounces you back to
- * the chat because the receipt is already waiting there and the page has
- * nothing more to say. Here the page is telling the user something they have
- * a day to act on, including how to stop it, so it waits to be read.
+ * No auto-redirect. The page is telling the user something they have a day to
+ * act on, including how to stop it, so it waits to be read.
  */
 function QueuedView({
   message,
@@ -888,6 +904,7 @@ async function readConfirmOutcome(res: Response): Promise<ConfirmOutcome> {
     reason?: string;
     error?: string;
     transactionId?: string;
+    explorerUrl?: string;
   };
 
   // A 2xx that is explicitly not ok. Today that is only "held"; matching on
@@ -897,13 +914,17 @@ async function readConfirmOutcome(res: Response): Promise<ConfirmOutcome> {
     return { kind: "queued", message: data.error ?? HELD_FALLBACK };
   }
 
-  return { kind: "sent", reference: String(data.transactionId ?? "").slice(0, 8) };
+  return {
+    kind: "sent",
+    txHash: String(data.transactionId ?? ""),
+    explorerUrl: data.explorerUrl ?? null,
+  };
 }
 
 function stageFor(outcome: ConfirmOutcome): Stage {
   return outcome.kind === "queued"
     ? { kind: "queued", message: outcome.message }
-    : { kind: "success", reference: outcome.reference };
+    : { kind: "success", txHash: outcome.txHash, explorerUrl: outcome.explorerUrl };
 }
 
 /** Turn raw WebAuthn/DOM errors into something a person can act on. */

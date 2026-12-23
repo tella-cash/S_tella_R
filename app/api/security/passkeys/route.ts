@@ -6,6 +6,7 @@ import {
   renameCredential,
   revokeCredential,
 } from "@/lib/webauthn/repository";
+import { sanitizeDeviceLabel } from "@/lib/webauthn/device-label";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +19,8 @@ export async function PATCH(request: Request) {
   if (!parsed.ok) return parsed.response;
 
   const { token, credentialId, deviceLabel } = parsed.body;
-  if (!token || !credentialId || !deviceLabel?.trim()) {
+  const label = sanitizeDeviceLabel(deviceLabel);
+  if (!token || !credentialId || !label) {
     return NextResponse.json(
       { error: "Missing token, credentialId, or deviceLabel." },
       { status: 400 },
@@ -33,12 +35,12 @@ export async function PATCH(request: Request) {
     );
   }
 
-  const updated = await renameCredential(ctx.user.id, credentialId, deviceLabel);
+  const updated = await renameCredential(ctx.user.id, credentialId, label);
   if (!updated) {
     return NextResponse.json({ error: "Passkey not found." }, { status: 404 });
   }
 
-  return NextResponse.json({ ok: true, deviceLabel: deviceLabel.trim().slice(0, 64) });
+  return NextResponse.json({ ok: true, deviceLabel: label });
 }
 
 export async function DELETE(request: Request) {

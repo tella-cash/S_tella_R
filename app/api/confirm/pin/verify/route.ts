@@ -13,6 +13,7 @@ import {
   sendFailureStatus,
 } from "@/lib/sends/execute";
 import { sendReceiptAndFollowUp } from "@/lib/sends/follow-up";
+import { explorerTxUrl } from "@/lib/wallet/network";
 
 export const dynamic = "force-dynamic";
 
@@ -97,6 +98,7 @@ export async function POST(request: Request) {
   return NextResponse.json({
     ok: true,
     transactionId: result.transactionId,
+    explorerUrl: explorerTxUrl(result.transactionId),
     amount: result.amount,
     token: result.token,
     recipientLabel: result.recipientLabel,

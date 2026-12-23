@@ -4,14 +4,27 @@ import {
   claimHeldSend,
   listDueHeldSends,
   markHeldSendOutcome,
+  moveHoldOnchain,
 } from "@/lib/held_sends/repository";
-import { performTransfer, recipientLabelFor } from "@/lib/sends/execute";
+import {
+  isAmbiguousFailure,
+  performTransfer,
+  recipientLabelFor,
+} from "@/lib/sends/execute";
+import {
+  invokePolicyReleaseHold,
+  isHoldNotActive,
+} from "@/lib/wallet/policy-contract";
 import { checkSendLimits, formatLimitFailure } from "@/lib/sends/limits";
 import { gateSpend } from "@/lib/users/wallet-gate";
 import { findUserById } from "@/lib/users/repository";
 import { notifyUser } from "@/lib/messaging/notify";
 import { offerBeneficiarySave } from "@/lib/beneficiaries/offer";
-import { reserveSend, releaseReservedSend } from "@/lib/transactions/repository";
+import {
+  recordTransaction,
+  reserveSend,
+  releaseReservedSend,
+} from "@/lib/transactions/repository";
 import { DAILY_WINDOW_HOURS } from "@/lib/sends/limits";
 import { raiseAlert } from "@/lib/observability/alerts";
 import type { HeldSend } from "@/lib/supabase/types";
@@ -89,6 +102,10 @@ async function releaseOne(hold: HeldSend): Promise<ReleaseOutcome> {
     await markHeldSendOutcome({ id: hold.id, state: "cancelled" });
     return "cancelled";
   }
+
+  // Funds already in contract escrow take their own path. Sending again would
+  // pay twice, and marking the row cancelled would not refund them.
+  if (hold.onchain_hold_id != null) return releaseEscrowed(hold, user);
 
   // Re-derived, never inherited. See the note above.
   const gate = gateSpend(user);
@@ -189,6 +206,38 @@ async function releaseOne(hold: HeldSend): Promise<ReleaseOutcome> {
     payload: claimed.payload,
   });
 
+  if (!transfer.ok && transfer.reason === "held_onchain") {
+    // The owner's on-chain policy escrowed it. Track the new hold; if that
+    // write fails the funds are in escrow with no record, so alert.
+    try {
+      await moveHoldOnchain(claimed.id, {
+        holdId: transfer.holdId,
+        releaseAt: transfer.releaseAt,
+      });
+      await releaseReservedSend(reservation.transactionId);
+    } catch (err) {
+      console.error("[cron:release-holds] recording on-chain hold failed", {
+        heldSendId: claimed.id,
+        holdId: transfer.holdId,
+        err,
+      });
+      raiseAlert({
+        kind: "transfer_unknown",
+        message: `On-chain hold ${transfer.holdId} was created but could not be recorded. Held send ${claimed.id}.`,
+        context: { sendId: claimed.id, holdId: transfer.holdId },
+        force: true,
+      });
+      await markHeldSendOutcome({ id: claimed.id, state: "unknown" });
+      return "unknown";
+    }
+    await tell(user, [
+      `The ${claimed.payload.amount} USDC queued for ${recipientLabelFor(claimed.payload)} is now held by your on-chain spend policy until ${new Date(transfer.releaseAt).toUTCString()}.`,
+      "",
+      'Reply "cancel send" before then and it comes back to you.',
+    ]);
+    return "skipped";
+  }
+
   if (!transfer.ok) {
     // 'unknown' rows stay for a person to reconcile against Horizon, exactly
     // like a pending send with outcome = 'unknown'. performTransfer has
@@ -253,6 +302,84 @@ async function releaseOne(hold: HeldSend): Promise<ReleaseOutcome> {
     });
   }
 
+  return "sent";
+}
+
+/**
+ * Release a hold that tella-policy has in escrow via `release_hold`.
+ *
+ * A definite refusal (still locked, frozen, paused) puts the row back to
+ * 'holding' for a later run: the funds are still in escrow, and marking it
+ * failed would strand them. A lost response, or a hold already settled on-chain,
+ * is 'unknown', as elsewhere.
+ */
+async function releaseEscrowed(
+  hold: HeldSend,
+  user: NonNullable<Awaited<ReturnType<typeof findUserById>>>,
+): Promise<ReleaseOutcome> {
+  const gate = gateSpend(user);
+  const secretCiphertext = user.stellar_secret_ciphertext;
+  if (!gate.ok || !secretCiphertext) return "skipped";
+
+  const claimed = await claimHeldSend(hold.id);
+  if (!claimed) return "skipped";
+
+  let txHash: string;
+  try {
+    ({ txHash } = await invokePolicyReleaseHold({
+      callerAddress: gate.address,
+      callerSecretCiphertext: secretCiphertext,
+      holdId: BigInt(claimed.onchain_hold_id!),
+    }));
+  } catch (err) {
+    console.error("[cron:release-holds] on-chain release failed", {
+      heldSendId: claimed.id,
+      err,
+    });
+    // A hold already settled on-chain must not be retried forever.
+    if (!isAmbiguousFailure(err) && !isHoldNotActive(err)) {
+      await markHeldSendOutcome({ id: claimed.id, state: "holding" });
+      return "failed";
+    }
+    await markHeldSendOutcome({ id: claimed.id, state: "unknown" });
+    raiseAlert({
+      kind: "transfer_unknown",
+      message: `On-chain hold ${claimed.onchain_hold_id} needs reconciling after a failed release. Held send ${claimed.id}.`,
+      context: { sendId: claimed.id },
+    });
+    await tell(user, [
+      `Something went wrong sending the ${claimed.payload.amount} USDC that was queued, and I can't tell whether it went through.`,
+      "",
+      'Check with "balance" before trying again — I don\'t want you sending twice.',
+    ]);
+    return "unknown";
+  }
+
+  await markHeldSendOutcome({ id: claimed.id, state: "sent" });
+  try {
+    await recordTransaction({
+      userId: user.id,
+      direction: "sent",
+      amountUsdc: claimed.payload.amount,
+      amountNgn: claimed.payload.amountNgn,
+      counterpartyLabel: recipientLabelFor(claimed.payload),
+      counterpartyAddress: claimed.payload.recipientAddress,
+      txHash,
+      stellarOperationId: txHash,
+      status: "complete",
+    });
+  } catch (err) {
+    // The money has moved; a missing history row must not report otherwise.
+    console.error("[cron:release-holds] recording release failed", {
+      heldSendId: claimed.id,
+      err,
+    });
+  }
+  await tell(user, [
+    `✓ Sent ${claimed.payload.amount} USDC to ${recipientLabelFor(claimed.payload)}.`,
+    "",
+    "This was the transfer you had queued.",
+  ]);
   return "sent";
 }
 

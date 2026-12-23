@@ -9,6 +9,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- With `STELLAR_USE_POLICY_CONTRACT=true`, a send that `tella-policy` escrows
+  is now recorded as a held send (with its on-chain hold id) instead of being
+  reported as sent. It is released with `release_hold`, and "cancel" and
+  "freeze" refund it with `cancel_hold`. Needs `migrations/0029`.
+- Contract calls that were refused, or never submitted, are reported as failed
+  rather than "outcome unknown".
+
 ### Added
 
 - `/.well-known/stellar.toml` now publishes a SEP-1 `[[CURRENCIES]]` entry for
@@ -56,6 +65,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   signs with Varial (Freighter), MetaMask Stellar Snap or LOBSTR, normalises
   their response shapes, and reports a declined signature as a friendly
   `WalletSignError` with code `rejected`.
+- New passkeys are labelled by browser and platform ("Safari on iPhone"), and
+  all passkey labels are stripped of markup and control characters and capped
+  at 64 characters.
+- The `/confirm` success card links to Stellar Expert and the public receipt
+  page, with a share button. It no longer redirects to the chat on its own;
+  the "Back to" button does that.
+- `tella-policy` accepts up to 3 guardians (`set_guardians`). Any one can
+  freeze; two can propose recovery to a new address, executable after 48 hours
+  and cancellable by the owner until then. Recovery moves contract state and
+  control of escrowed holds, not the Stellar account's signing keys.
+- `tella-policy` beneficiary allowlist (max 25 per owner) with an optional
+  `strict_allowlist` mode: sends to anyone else are timelocked, and batch and
+  delegated sends to them are refused. While strict mode is on, adding a
+  beneficiary or disabling the mode takes effect after at least 24 hours.
+  Requires a contract upgrade to take effect on a deployed instance.
 - A refused send now says whether the wallet is still activating or not yet
   set up, and what to do about it.
 - `/status` chat command: network, linked Telegram username, truncated

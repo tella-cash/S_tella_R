@@ -13,8 +13,13 @@
 import {
   isAmbiguousFailure,
   formatSendResultForChat,
+  performTransfer,
   sendFailureStatus,
+  type TransferDeps,
 } from "./execute";
+import { PolicyContractRejectedError } from "@/lib/wallet/policy-contract";
+import { tallyHeld } from "@/lib/held_sends/repository";
+import type { SendPayload } from "@/lib/supabase/types";
 import { TransactionFailedError } from "@stellar/stellar-sdk";
 
 /** A TransactionFailedError, without needing a real Horizon response object. */
@@ -129,9 +134,153 @@ check("an inactive wallet is 409", sendFailureStatus("wallet_inactive"), 409);
 check("a definite transfer failure is 502", sendFailureStatus("transfer_failed"), 502);
 check("an ambiguous transfer failure is 502", sendFailureStatus("transfer_unknown"), 502);
 
-const total = passed + failures.length;
-console.log(`execute: ${passed}/${total} passed`);
-if (failures.length) {
-  console.error("\nFailures:\n" + failures.join("\n"));
-  process.exit(1);
+/* ---------- performTransfer: contract-enabled and classic modes ---------- */
+
+const payload = {
+  amount: "12.5",
+  amountNgn: "0",
+  token: "USDC",
+  recipientAddress: "GRECIPIENT",
+} as SendPayload;
+
+const args = {
+  userId: "user",
+  sendId: "send",
+  fromAddress: "GOWNER",
+  secretCiphertext: "cipher",
+  transactionRowId: "row",
+  payload,
+};
+
+function fakeDeps(overrides: Partial<TransferDeps> = {}) {
+  const calls: string[] = [];
+  const completed: { txHash: string; operationId: string }[] = [];
+  const deps: TransferDeps = {
+    usePolicyContract: () => true,
+    invokePolicySendOrHold: async () => {
+      calls.push("contract");
+      return { txHash: "policytx", outcome: ["Executed"] };
+    },
+    readOnChainHoldReleaseAt: async () => "2030-01-01T00:00:00.000Z",
+    buildSignedPayment: async () => {
+      calls.push("build");
+      return "xdr";
+    },
+    submitSignedPayment: async () => {
+      calls.push("submit");
+      return { txHash: "classictx", operationId: "op" };
+    },
+    attachStellarTxXdr: async () => {
+      calls.push("attach");
+    },
+    completeStellarSend: async (_id, result) => {
+      completed.push(result);
+    },
+    raiseAlert: () => {
+      calls.push("alert");
+    },
+    ...overrides,
+  };
+  return { deps, calls, completed };
 }
+
+async function transferTests() {
+  const classic = fakeDeps({ usePolicyContract: () => false });
+  check("classic mode succeeds", await performTransfer(args, classic.deps), {
+    ok: true,
+    transactionId: "classictx",
+  });
+  check("classic mode never touches the contract", classic.calls, ["build", "attach", "submit"]);
+
+  const executed = fakeDeps();
+  check("contract mode succeeds", await performTransfer(args, executed.deps), {
+    ok: true,
+    transactionId: "policytx",
+  });
+  check("contract mode builds no classic payment", executed.calls, ["contract"]);
+  check("contract mode records the on-chain tx hash", executed.completed, [
+    { txHash: "policytx", operationId: "policytx" },
+  ]);
+
+  const held = fakeDeps({
+    invokePolicySendOrHold: async () => ({ txHash: "holdtx", outcome: ["Held", BigInt(7)] }),
+  });
+  check("an escrowed send is not reported as sent", await performTransfer(args, held.deps), {
+    ok: false,
+    reason: "held_onchain",
+    holdId: "7",
+    releaseAt: "2030-01-01T00:00:00.000Z",
+    txHash: "holdtx",
+  });
+  check("an escrowed send does not complete the history row", held.completed, []);
+
+  const unreadable = fakeDeps({
+    invokePolicySendOrHold: async () => ({ txHash: "holdtx", outcome: ["Held", BigInt(8)] }),
+    readOnChainHoldReleaseAt: async () => {
+      throw new Error("rpc down");
+    },
+  });
+  const fallback = await performTransfer(args, unreadable.deps);
+  check(
+    "a failed release-time read keeps the hold id and picks a future time",
+    !fallback.ok && fallback.reason === "held_onchain"
+      ? [fallback.holdId, Date.parse(fallback.releaseAt) > Date.now()]
+      : fallback,
+    ["8", true],
+  );
+
+  const rejected = fakeDeps({
+    invokePolicySendOrHold: async () => {
+      throw new PolicyContractRejectedError("over the on-chain limit");
+    },
+  });
+  check("a refused contract call is definite", await performTransfer(args, rejected.deps), {
+    ok: false,
+    reason: "failed",
+  });
+  check("a definite refusal raises no alert", rejected.calls, []);
+
+  const lost = fakeDeps({
+    invokePolicySendOrHold: async () => {
+      throw new Error("socket hang up");
+    },
+  });
+  check("a lost contract response is ambiguous", await performTransfer(args, lost.deps), {
+    ok: false,
+    reason: "unknown",
+  });
+  check("an ambiguous contract call does not fall back to classic", lost.calls, ["alert"]);
+
+  const odd = fakeDeps({
+    invokePolicySendOrHold: async () => ({ txHash: "t", outcome: null }),
+  });
+  check("an undecodable result is never reported as sent", await performTransfer(args, odd.deps), {
+    ok: false,
+    reason: "unknown",
+  });
+
+  check(
+    "on-chain escrow is tallied separately from off-chain holds",
+    tallyHeld([
+      { payload, onchain_hold_id: null },
+      { payload, onchain_hold_id: "3" },
+    ]),
+    { total: 25, escrowed: 12.5 },
+  );
+}
+
+async function main() {
+  await transferTests();
+
+  const total = passed + failures.length;
+  console.log(`execute: ${passed}/${total} passed`);
+  if (failures.length) {
+    console.error("\nFailures:\n" + failures.join("\n"));
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

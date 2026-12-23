@@ -93,49 +93,109 @@ export function isPolicyContractExecutionEnabled(): boolean {
   );
 }
 
-async function submitPolicyContractCall({
+/**
+ * A policy-contract call that definitely did not take effect: it was never
+ * submitted, or the network refused it, or it was applied and failed.
+ *
+ * The send path reads this as a definite rejection (see isAmbiguousFailure),
+ * so it must only be thrown when nothing can have moved. A lost response after
+ * submission is NOT this error.
+ */
+export class PolicyContractRejectedError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "PolicyContractRejectedError";
+  }
+}
+
+/**
+ * The contract refused because the hold is already released or cancelled
+ * (`Error::HoldNotActive`). Retrying cannot succeed; a person has to check
+ * which of the two happened.
+ */
+export function isHoldNotActive(err: unknown): boolean {
+  return (
+    err instanceof PolicyContractRejectedError &&
+    /Error\(Contract, #9\)/.test(err.message)
+  );
+}
+
+/** The RPC calls a policy invocation needs, so tests can substitute them. */
+export type PolicyRpc = Pick<
+  rpc.Server,
+  "getAccount" | "prepareTransaction" | "sendTransaction" | "pollTransaction"
+>;
+
+/** A ledger closes about every 5s; the SDK default of 5 polls is too tight. */
+const POLL_ATTEMPTS = 20;
+
+export async function submitPolicyContractCall({
   signerAddress,
   secretCiphertext,
   method,
   args,
+  server,
 }: {
   signerAddress: string;
   secretCiphertext: string;
   method: string;
   args: xdr.ScVal[];
+  server?: PolicyRpc;
 }): Promise<{ txHash: string; outcome: unknown }> {
-  const contractId = getPolicyContractId();
-  if (!contractId) {
-    throw new Error(
-      `No TellaPolicyContract deployed for ${stellarNetwork()} — deploy contracts/tella-policy first`,
+  // Everything up to sendTransaction happens locally or is read-only, so any
+  // failure in here (including a simulation that trips a spend limit) is
+  // definite: no transaction exists on the network.
+  let client: PolicyRpc;
+  let prepared: Awaited<ReturnType<PolicyRpc["prepareTransaction"]>>;
+  try {
+    const contractId = getPolicyContractId();
+    if (!contractId) {
+      throw new Error(
+        `No TellaPolicyContract deployed for ${stellarNetwork()} — deploy contracts/tella-policy first`,
+      );
+    }
+
+    client = server ?? getStellarRpc();
+    const account = await client.getAccount(signerAddress);
+    const contract = new Contract(contractId);
+
+    const tx = new TransactionBuilder(account, {
+      fee: BASE_FEE,
+      networkPassphrase: networkPassphrase(),
+    })
+      .addOperation(contract.call(method, ...args))
+      .setTimeout(60)
+      .build();
+
+    prepared = await client.prepareTransaction(tx);
+    const secret = decryptSecretKey(secretCiphertext);
+    prepared.sign(Keypair.fromSecret(secret));
+  } catch (err) {
+    throw new PolicyContractRejectedError(
+      `Policy contract ${method} was not submitted: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
     );
   }
 
-  const server = getStellarRpc();
-  const account = await server.getAccount(signerAddress);
-  const contract = new Contract(contractId);
-
-  const tx = new TransactionBuilder(account, {
-    fee: BASE_FEE,
-    networkPassphrase: networkPassphrase(),
-  })
-    .addOperation(contract.call(method, ...args))
-    .setTimeout(60)
-    .build();
-
-  const prepared = await server.prepareTransaction(tx);
-  const secret = decryptSecretKey(secretCiphertext);
-  prepared.sign(Keypair.fromSecret(secret));
-
-  const sent = await server.sendTransaction(prepared);
+  // From here a thrown error means "no verdict" and stays a plain error.
+  const sent = await client.sendTransaction(prepared);
   if (sent.status === "ERROR") {
-    throw new Error(`Policy contract ${method} sendTransaction failed: ${sent.hash}`);
+    throw new PolicyContractRejectedError(
+      `Policy contract ${method} sendTransaction was refused: ${sent.hash}`,
+    );
   }
 
-  const final = await server.pollTransaction(sent.hash);
+  const final = await client.pollTransaction(sent.hash, {
+    attempts: POLL_ATTEMPTS,
+  });
+  if (final.status === rpc.Api.GetTransactionStatus.FAILED) {
+    throw new PolicyContractRejectedError(
+      `Policy contract ${method} failed on-chain: ${sent.hash}`,
+    );
+  }
   if (final.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
     throw new Error(
-      `Policy contract ${method} did not succeed (${final.status}): ${sent.hash}`,
+      `Policy contract ${method} outcome unknown (${final.status}): ${sent.hash}`,
     );
   }
 
@@ -143,25 +203,44 @@ async function submitPolicyContractCall({
   return { txHash: sent.hash, outcome };
 }
 
+/** The contract's `SendResult` enum, as decoded by `scValToNative`. */
+export type SendOrHoldResult =
+  | { kind: "executed" }
+  | { kind: "held"; holdId: bigint };
+
 /**
- * Simulates a read-only `is_frozen(owner)` call against `TellaPolicyContract`.
- * Returns `null` if no contract is deployed on the active network.
+ * Decode what `send_or_hold` returned. A tagged Soroban enum arrives as
+ * `["Executed"]` or `["Held", id]`.
+ *
+ * Throws a plain (ambiguous) error on anything else: the transaction did
+ * succeed, so we must not claim nothing moved, and must not guess "sent".
  */
-export async function readOnChainFrozen(ownerAddress: string): Promise<boolean | null> {
+export function parseSendOrHoldOutcome(outcome: unknown): SendOrHoldResult {
+  if (Array.isArray(outcome)) {
+    if (outcome[0] === "Executed") return { kind: "executed" };
+    if (outcome[0] === "Held" && typeof outcome[1] === "bigint") {
+      return { kind: "held", holdId: outcome[1] };
+    }
+  }
+  throw new Error("Unrecognized send_or_hold result from TellaPolicyContract");
+}
+
+/** Simulates a read-only contract call and returns its decoded value. */
+async function simulatePolicyRead(
+  sourceAddress: string,
+  method: string,
+  args: xdr.ScVal[],
+  server: Pick<rpc.Server, "getAccount" | "simulateTransaction"> = getStellarRpc(),
+): Promise<unknown> {
   const contractId = getPolicyContractId();
   if (!contractId) return null;
 
-  const server = getStellarRpc();
-  const sourceAccount = await server.getAccount(ownerAddress);
-  const contract = new Contract(contractId);
-
+  const sourceAccount = await server.getAccount(sourceAddress);
   const tx = new TransactionBuilder(sourceAccount, {
     fee: BASE_FEE,
     networkPassphrase: networkPassphrase(),
   })
-    .addOperation(
-      contract.call("is_frozen", new Address(ownerAddress).toScVal()),
-    )
+    .addOperation(new Contract(contractId).call(method, ...args))
     .setTimeout(30)
     .build();
 
@@ -171,8 +250,33 @@ export async function readOnChainFrozen(ownerAddress: string): Promise<boolean |
       `Policy contract simulation failed: ${"error" in sim ? sim.error : "no result"}`,
     );
   }
+  return scValToNative(sim.result.retval);
+}
 
-  return Boolean(scValToNative(sim.result.retval));
+/** When an on-chain hold unlocks, as an ISO timestamp. */
+export async function readOnChainHoldReleaseAt(
+  sourceAddress: string,
+  holdId: bigint,
+): Promise<string | null> {
+  const hold = (await simulatePolicyRead(sourceAddress, "get_hold", [
+    nativeToScVal(holdId, { type: "u64" }),
+  ])) as { release_at?: bigint } | null;
+  return hold?.release_at
+    ? new Date(Number(hold.release_at) * 1000).toISOString()
+    : null;
+}
+
+/**
+ * Simulates a read-only `is_frozen(owner)` call against `TellaPolicyContract`.
+ * Returns `null` if no contract is deployed on the active network.
+ */
+export async function readOnChainFrozen(ownerAddress: string): Promise<boolean | null> {
+  if (!getPolicyContractId()) return null;
+  return Boolean(
+    await simulatePolicyRead(ownerAddress, "is_frozen", [
+      new Address(ownerAddress).toScVal(),
+    ]),
+  );
 }
 
 /** Invokes `send_or_hold(owner, to, amount)` on `TellaPolicyContract` via Stellar RPC. */
@@ -339,4 +443,102 @@ export async function invokePolicySetPolicy({
       guardianVal,
     ],
   });
+}
+
+/**
+ * Adds a trusted beneficiary via `add_beneficiary(owner, beneficiary)`. While
+ * strict mode is on, the entry only takes effect after the contract timelock.
+ */
+export async function invokePolicyAddBeneficiary({
+  ownerAddress,
+  secretCiphertext,
+  beneficiaryAddress,
+  server,
+}: {
+  ownerAddress: string;
+  secretCiphertext: string;
+  beneficiaryAddress: string;
+  server?: PolicyRpc;
+}): Promise<{ txHash: string; outcome: unknown }> {
+  return submitPolicyContractCall({
+    signerAddress: ownerAddress,
+    secretCiphertext,
+    method: "add_beneficiary",
+    args: [
+      new Address(ownerAddress).toScVal(),
+      new Address(beneficiaryAddress).toScVal(),
+    ],
+    server,
+  });
+}
+
+/** Removes a trusted beneficiary immediately via `remove_beneficiary`. */
+export async function invokePolicyRemoveBeneficiary({
+  ownerAddress,
+  secretCiphertext,
+  beneficiaryAddress,
+  server,
+}: {
+  ownerAddress: string;
+  secretCiphertext: string;
+  beneficiaryAddress: string;
+  server?: PolicyRpc;
+}): Promise<{ txHash: string; outcome: unknown }> {
+  return submitPolicyContractCall({
+    signerAddress: ownerAddress,
+    secretCiphertext,
+    method: "remove_beneficiary",
+    args: [
+      new Address(ownerAddress).toScVal(),
+      new Address(beneficiaryAddress).toScVal(),
+    ],
+    server,
+  });
+}
+
+/**
+ * Turns strict allowlist mode on (at once) or off (after the contract
+ * timelock) via `set_strict_allowlist(owner, enabled)`.
+ */
+export async function invokePolicySetStrictAllowlist({
+  ownerAddress,
+  secretCiphertext,
+  enabled,
+  server,
+}: {
+  ownerAddress: string;
+  secretCiphertext: string;
+  enabled: boolean;
+  server?: PolicyRpc;
+}): Promise<{ txHash: string; outcome: unknown }> {
+  return submitPolicyContractCall({
+    signerAddress: ownerAddress,
+    secretCiphertext,
+    method: "set_strict_allowlist",
+    args: [new Address(ownerAddress).toScVal(), nativeToScVal(enabled)],
+    server,
+  });
+}
+
+/**
+ * Simulates `is_beneficiary(owner, beneficiary)`. Returns `null` if no
+ * contract is deployed on the active network.
+ */
+export async function readOnChainIsBeneficiary(
+  ownerAddress: string,
+  beneficiaryAddress: string,
+  server?: Pick<rpc.Server, "getAccount" | "simulateTransaction">,
+): Promise<boolean | null> {
+  if (!getPolicyContractId()) return null;
+  return Boolean(
+    await simulatePolicyRead(
+      ownerAddress,
+      "is_beneficiary",
+      [
+        new Address(ownerAddress).toScVal(),
+        new Address(beneficiaryAddress).toScVal(),
+      ],
+      server,
+    ),
+  );
 }

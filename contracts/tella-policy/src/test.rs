@@ -51,6 +51,310 @@ fn setup_env() -> (
 }
 
 #[test]
+fn beneficiary_list_is_bounded_and_idempotent() {
+    let (env, _, owner, recipient, _, _, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+
+    assert!(!client.is_beneficiary(&owner, &recipient));
+    client.add_beneficiary(&owner, &recipient);
+    client.add_beneficiary(&owner, &recipient);
+    assert_eq!(env.auths()[0].0, owner);
+    assert!(client.is_beneficiary(&owner, &recipient));
+    assert_eq!(client.get_beneficiaries(&owner).len(), 1);
+
+    for _ in 1..25 {
+        client.add_beneficiary(&owner, &Address::generate(&env));
+    }
+    assert_eq!(
+        client.try_add_beneficiary(&owner, &Address::generate(&env)),
+        Err(Ok(Error::TooManyBeneficiaries))
+    );
+
+    client.remove_beneficiary(&owner, &recipient);
+    client.remove_beneficiary(&owner, &recipient);
+    assert_eq!(env.auths()[0].0, owner);
+    assert!(!client.is_beneficiary(&owner, &recipient));
+    assert_eq!(client.get_beneficiaries(&owner).len(), 24);
+}
+
+#[test]
+fn strict_allowlist_sends_to_trusted_and_holds_everyone_else() {
+    let (env, _, owner, recipient, _, stranger, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+
+    client.add_beneficiary(&owner, &recipient);
+    client.set_strict_allowlist(&owner, &true);
+    assert!(client.is_strict_allowlist(&owner));
+
+    assert_eq!(
+        client.send_or_hold(&owner, &recipient, &10),
+        SendResult::Executed
+    );
+    let SendResult::Held(hold_id) = client.send_or_hold(&owner, &stranger, &10) else {
+        panic!("an unlisted recipient must be held");
+    };
+    assert_eq!(token.balance(&stranger), 0);
+    assert_eq!(
+        client.try_release_hold(&hold_id),
+        Err(Ok(Error::HoldStillLocked))
+    );
+
+    env.ledger().set_timestamp(1_700_000_000 + 86_400);
+    client.release_hold(&hold_id);
+    assert_eq!(token.balance(&stranger), 10);
+}
+
+#[test]
+fn strict_allowlist_delays_new_entries_and_disabling() {
+    let (env, _, owner, recipient, _, stranger, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let start = 1_700_000_000;
+
+    // A short hold duration does not shorten the strict delay.
+    client.set_policy(&owner, &0, &0, &1_000_000, &1, &None);
+    client.set_strict_allowlist(&owner, &true);
+    client.add_beneficiary(&owner, &stranger);
+    assert!(!client.is_beneficiary(&owner, &stranger));
+    assert!(matches!(
+        client.send_or_hold(&owner, &stranger, &10),
+        SendResult::Held(_)
+    ));
+
+    client.set_strict_allowlist(&owner, &false);
+    env.ledger().set_timestamp(start + 100);
+    client.set_strict_allowlist(&owner, &false);
+    env.ledger().set_timestamp(start + 86_399);
+    assert!(client.is_strict_allowlist(&owner));
+    assert!(!client.is_beneficiary(&owner, &stranger));
+
+    env.ledger().set_timestamp(start + 86_400);
+    assert!(client.is_beneficiary(&owner, &stranger));
+    assert!(!client.is_strict_allowlist(&owner));
+    assert_eq!(
+        client.send_or_hold(&owner, &recipient, &10),
+        SendResult::Executed
+    );
+}
+
+#[test]
+fn strict_allowlist_covers_batch_and_delegated_sends() {
+    let (env, _, owner, recipient, _, stranger, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let delegate = Address::generate(&env);
+    TokenClient::new(&env, &token_id).approve(&owner, &contract_id, &1_000, &10_000);
+    client.authorize_delegate(&owner, &delegate, &0, &0, &0, &soroban_sdk::vec![&env]);
+    client.add_beneficiary(&owner, &recipient);
+    client.set_strict_allowlist(&owner, &true);
+
+    let items = soroban_sdk::vec![
+        &env,
+        BatchTransferItem {
+            to: recipient.clone(),
+            amount: 10
+        },
+        BatchTransferItem {
+            to: stranger.clone(),
+            amount: 10
+        }
+    ];
+    assert_eq!(
+        client.try_batch_send(&owner, &items),
+        Err(Ok(Error::RecipientNotAllowed))
+    );
+    assert_eq!(
+        client.try_delegated_send(&owner, &delegate, &stranger, &10),
+        Err(Ok(Error::RecipientNotAllowed))
+    );
+    client.delegated_send(&owner, &delegate, &recipient, &10);
+}
+
+const RECOVERY_DELAY: u64 = 2 * 86_400;
+
+/// Sets three guardians for `owner` and returns them.
+fn three_guardians(
+    env: &Env,
+    client: &TellaPolicyContractClient,
+    owner: &Address,
+) -> [Address; 3] {
+    let set = [
+        Address::generate(env),
+        Address::generate(env),
+        Address::generate(env),
+    ];
+    client.set_guardians(
+        owner,
+        &soroban_sdk::vec![env, set[0].clone(), set[1].clone(), set[2].clone()],
+    );
+    set
+}
+
+#[test]
+fn guardian_set_is_bounded_and_distinct() {
+    let (env, _, owner, _, guardian, _, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+
+    let mut four = soroban_sdk::Vec::new(&env);
+    for _ in 0..4 {
+        four.push_back(Address::generate(&env));
+    }
+    let duplicate = soroban_sdk::vec![&env, guardian.clone(), guardian.clone()];
+    let with_owner = soroban_sdk::vec![&env, owner.clone()];
+    for bad in [four, duplicate, with_owner] {
+        assert_eq!(
+            client.try_set_guardians(&owner, &bad),
+            Err(Ok(Error::InvalidGuardians))
+        );
+    }
+    assert_eq!(client.get_guardians(&owner).len(), 0);
+}
+
+#[test]
+fn any_guardian_can_freeze_and_updating_caps_keeps_the_set() {
+    let (env, _, owner, _, _, stranger, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let guardians = three_guardians(&env, &client, &owner);
+
+    client.set_policy(&owner, &100, &0, &0, &86_400, &None);
+    assert_eq!(client.get_guardians(&owner).len(), 3);
+    assert_eq!(
+        client.get_policy(&owner).guardian,
+        Some(guardians[0].clone())
+    );
+
+    for guardian in guardians.iter() {
+        client.freeze(&owner, guardian);
+        assert!(client.is_frozen(&owner));
+        client.unfreeze(&owner);
+    }
+    assert_eq!(
+        client.try_freeze(&owner, &stranger),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    // The single-guardian entrypoint replaces the whole set.
+    client.set_guardian(&owner, &Some(stranger.clone()));
+    assert_eq!(client.get_guardians(&owner).len(), 1);
+    assert_eq!(
+        client.try_freeze(&owner, &guardians[1]),
+        Err(Ok(Error::Unauthorized))
+    );
+}
+
+#[test]
+fn recovery_needs_two_guardians_and_a_48h_timelock() {
+    let (env, _, owner, recipient, _, stranger, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+    let [g1, g2, g3] = three_guardians(&env, &client, &owner);
+    let new_owner = Address::generate(&env);
+    client.set_policy(&owner, &0, &1_000, &50, &86_400, &None);
+    let SendResult::Held(hold_id) = client.send_or_hold(&owner, &recipient, &60) else {
+        panic!("expected a hold");
+    };
+
+    assert_eq!(
+        client.try_propose_recovery(&owner, &stranger, &new_owner),
+        Err(Ok(Error::Unauthorized))
+    );
+    client.propose_recovery(&owner, &g1, &new_owner);
+    // The same guardian again, or a different target, does not arm it.
+    client.propose_recovery(&owner, &g1, &new_owner);
+    client.propose_recovery(&owner, &g3, &stranger);
+    assert_eq!(
+        client.try_execute_recovery(&owner),
+        Err(Ok(Error::NoRecoveryPending))
+    );
+
+    client.propose_recovery(&owner, &g2, &new_owner);
+    env.ledger()
+        .set_timestamp(1_700_000_000 + RECOVERY_DELAY - 1);
+    assert_eq!(
+        client.try_execute_recovery(&owner),
+        Err(Ok(Error::RecoveryStillLocked))
+    );
+
+    env.ledger().set_timestamp(1_700_000_000 + RECOVERY_DELAY);
+    client.execute_recovery(&owner);
+    assert_eq!(env.auths()[0].0, new_owner);
+    assert_eq!(client.get_recovered_to(&owner), Some(new_owner.clone()));
+    assert_eq!(client.get_policy(&new_owner).daily_limit, 1_000);
+    assert_eq!(client.get_guardians(&new_owner).len(), 3);
+    assert_eq!(client.get_daily_spend(&new_owner).spent, 60);
+    assert!(client.is_frozen(&owner));
+    assert_eq!(
+        client.try_unfreeze(&owner),
+        Err(Ok(Error::AlreadyRecovered))
+    );
+    assert_eq!(
+        client.try_cancel_hold(&owner, &hold_id),
+        Err(Ok(Error::AlreadyRecovered))
+    );
+    assert_eq!(
+        client.try_cancel_hold(&stranger, &hold_id),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    client.cancel_hold(&new_owner, &hold_id);
+    assert_eq!(token.balance(&new_owner), 60);
+}
+
+#[test]
+fn owner_can_cancel_recovery_until_it_executes() {
+    let (env, _, owner, _, _, _, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let [g1, g2, _] = three_guardians(&env, &client, &owner);
+    let new_owner = Address::generate(&env);
+
+    client.propose_recovery(&owner, &g1, &new_owner);
+    client.propose_recovery(&owner, &g2, &new_owner);
+    assert_eq!(
+        client.try_propose_recovery(&owner, &g1, &new_owner),
+        Err(Ok(Error::RecoveryPending))
+    );
+
+    env.ledger()
+        .set_timestamp(1_700_000_000 + RECOVERY_DELAY + 1);
+    client.cancel_recovery(&owner);
+    assert_eq!(env.auths()[0].0, owner);
+    assert_eq!(
+        client.try_execute_recovery(&owner),
+        Err(Ok(Error::NoRecoveryPending))
+    );
+
+    // Changing guardians discards a proposal too.
+    client.propose_recovery(&owner, &g1, &new_owner);
+    client.set_guardians(&owner, &soroban_sdk::vec![&env, g1, g2]);
+    assert_eq!(client.get_recovery(&owner), None);
+}
+
+#[test]
+fn recovery_rejects_used_targets_and_expires() {
+    let (env, _, owner, _, _, stranger, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let [g1, g2, _] = three_guardians(&env, &client, &owner);
+    let new_owner = Address::generate(&env);
+
+    client.set_policy(&stranger, &1, &0, &0, &86_400, &None);
+    for bad in [owner.clone(), g2.clone(), stranger] {
+        assert_eq!(
+            client.try_propose_recovery(&owner, &g1, &bad),
+            Err(Ok(Error::InvalidRecoveryTarget))
+        );
+    }
+
+    client.propose_recovery(&owner, &g1, &new_owner);
+    client.propose_recovery(&owner, &g2, &new_owner);
+    env.ledger()
+        .set_timestamp(1_700_000_000 + RECOVERY_DELAY + 7 * 86_400 + 1);
+    assert_eq!(
+        client.try_execute_recovery(&owner),
+        Err(Ok(Error::NoRecoveryPending))
+    );
+    client.propose_recovery(&owner, &g1, &new_owner);
+}
+
+#[test]
 fn constructor_pins_admin_and_token() {
     let (env, admin, _, _, _, _, token_id, contract_id) = setup_env();
     let client = TellaPolicyContractClient::new(&env, &contract_id);

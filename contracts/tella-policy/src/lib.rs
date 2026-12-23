@@ -7,12 +7,17 @@
 //! - Per-transfer ceiling (`max_single`)
 //! - Rolling 24-hour cumulative spend cap (`daily_limit`)
 //! - Timelocked large-send escrow (`hold_threshold` + `hold_duration_secs`)
-//! - Asymmetric panic freeze: a registered `guardian` (or the `owner`) can
-//!   freeze outbound transfers, delegated agents, and pending hold releases,
-//!   while ONLY `owner` can unfreeze or cancel holds.
+//! - Asymmetric panic freeze: any of up to 3 registered guardians (or the
+//!   `owner`) can freeze outbound transfers, delegated agents, and pending hold
+//!   releases, while ONLY `owner` can unfreeze or cancel holds.
+//! - Guardian recovery: 2 guardians can propose moving an owner's contract state
+//!   to a new address, executable after 48h and cancellable by `owner` until
+//!   then. It does not, and cannot, change the Stellar account's signing keys.
 //! - Bounded delegated-signer policies (`authorize_delegate` / `revoke_delegate` /
 //!   `delegated_send`) for AI agents, recurring bots, or secondary devices with
 //!   hard per-tx caps, rolling 24h caps, recipient allowlists, and expiry.
+//! - Per-owner beneficiary allowlist (max 25) with an optional strict mode that
+//!   timelocks sends to anyone else.
 //! - Admin emergency circuit breaker (`pause` / `unpause`) with safe-exit
 //!   `cancel_hold` refunds preserved during pause, plus SEP-49 gated WASM
 //!   `upgrade`.
@@ -54,6 +59,15 @@ const MAX_BATCH_RECIPIENTS: u32 = 10;
 const MAX_BATCH_CANCEL_HOLDS: u32 = 10;
 /// Bounds the `OwnerHolds` entry so it can never outgrow ledger entry limits.
 const MAX_ACTIVE_HOLDS_PER_OWNER: u32 = 100;
+const MAX_BENEFICIARIES: u32 = 25;
+/// Floor for the strict-allowlist delay, whatever `hold_duration_secs` says.
+const MIN_STRICT_DELAY_SECS: u64 = 86_400;
+const MAX_GUARDIANS: u32 = 3;
+const RECOVERY_THRESHOLD: u32 = 2;
+const RECOVERY_DELAY_SECS: u64 = 2 * 86_400;
+/// An armed recovery that is not executed within this long after its timelock
+/// lapses, so a target that can never sign does not block a new proposal.
+const RECOVERY_EXPIRY_SECS: u64 = 7 * 86_400;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -82,6 +96,18 @@ pub enum DataKey {
     DelegateDailySpend(Address, Address),
     /// Per-owner ids of holds still in `Holding` status (persistent storage).
     OwnerHolds(Address),
+    /// Per-owner beneficiary allowlist, capped at 25 (persistent storage).
+    Beneficiaries(Address),
+    /// Present while strict allowlist mode is on. Holds the timestamp at which
+    /// a requested disable takes effect, or 0 if none (persistent storage).
+    StrictAllowlist(Address),
+    /// Per-owner guardian set, max 3. Absent for owners who only ever used the
+    /// single `SpendPolicy::guardian` field (persistent storage).
+    Guardians(Address),
+    /// Per-owner recovery votes and timelock (persistent storage).
+    Recovery(Address),
+    /// Set once an owner has been recovered to a new address (persistent storage).
+    RecoveredTo(Address),
 }
 
 #[contracttype]
@@ -153,6 +179,32 @@ pub struct BatchTransferItem {
     pub amount: i128,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Beneficiary {
+    pub address: Address,
+    /// Ledger timestamp from which this entry counts as trusted.
+    pub active_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryVote {
+    pub guardian: Address,
+    pub new_owner: Address,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryProposal {
+    /// At most one current vote per guardian.
+    pub votes: Vec<RecoveryVote>,
+    /// Set once `RECOVERY_THRESHOLD` guardians agree.
+    pub new_owner: Option<Address>,
+    /// Earliest execution time; 0 until the threshold is reached.
+    pub execute_after: u64,
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -174,7 +226,14 @@ pub enum Error {
     RecipientNotAllowed = 15,
     TooManyAllowedRecipients = 16,
     InvalidBatch = 17,
-    TooManyActiveHolds = 18,
+    TooManyBeneficiaries = 18,
+    InvalidGuardians = 19,
+    NoRecoveryPending = 20,
+    RecoveryPending = 21,
+    RecoveryStillLocked = 22,
+    AlreadyRecovered = 23,
+    InvalidRecoveryTarget = 24,
+    TooManyActiveHolds = 25,
 }
 
 #[contractevent]
@@ -342,6 +401,71 @@ pub struct DelegatedSendHeld {
     pub release_at: u64,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BeneficiaryAdded {
+    #[topic]
+    pub owner: Address,
+    #[topic]
+    pub beneficiary: Address,
+    pub active_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BeneficiaryRemoved {
+    #[topic]
+    pub owner: Address,
+    #[topic]
+    pub beneficiary: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StrictAllowlistUpdated {
+    #[topic]
+    pub owner: Address,
+    pub enabled: bool,
+    /// When the change takes effect.
+    pub effective_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianSetUpdated {
+    #[topic]
+    pub owner: Address,
+    pub guardians: Vec<Address>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryProposed {
+    #[topic]
+    pub owner: Address,
+    #[topic]
+    pub guardian: Address,
+    pub new_owner: Address,
+    /// 0 while still short of the threshold.
+    pub execute_after: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryCancelled {
+    #[topic]
+    pub owner: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnerRecovered {
+    #[topic]
+    pub owner: Address,
+    #[topic]
+    pub new_owner: Address,
+}
+
 fn bump_instance(env: &Env) {
     env.storage()
         .instance()
@@ -417,6 +541,119 @@ fn require_not_paused(env: &Env) -> Result<(), Error> {
         return Err(Error::ContractPaused);
     }
     Ok(())
+}
+
+fn read_beneficiaries(env: &Env, owner: &Address) -> Vec<Beneficiary> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Beneficiaries(owner.clone()))
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn is_strict(env: &Env, owner: &Address) -> bool {
+    let disable_at: Option<u64> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::StrictAllowlist(owner.clone()));
+    match disable_at {
+        Some(at) => at == 0 || env.ledger().timestamp() < at,
+        None => false,
+    }
+}
+
+/// How long strict mode delays anything that would widen where funds can go.
+fn strict_delay(policy: &SpendPolicy) -> u64 {
+    policy.hold_duration_secs.max(MIN_STRICT_DELAY_SECS)
+}
+
+fn is_trusted(env: &Env, owner: &Address, to: &Address) -> bool {
+    let now = env.ledger().timestamp();
+    read_beneficiaries(env, owner)
+        .iter()
+        .any(|b| b.address == *to && b.active_at <= now)
+}
+
+/// Whether strict mode applies to a send from `owner` to `to`.
+fn is_blocked_by_allowlist(env: &Env, owner: &Address, to: &Address) -> bool {
+    is_strict(env, owner) && !is_trusted(env, owner, to)
+}
+
+fn read_guardians(env: &Env, owner: &Address) -> Vec<Address> {
+    if let Some(set) = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Guardians(owner.clone()))
+    {
+        return set;
+    }
+    let legacy: Option<SpendPolicy> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Policy(owner.clone()));
+    let mut set = Vec::new(env);
+    if let Some(guardian) = legacy.and_then(|p| p.guardian) {
+        set.push_back(guardian);
+    }
+    set
+}
+
+fn has_key(env: &Env, key: DataKey) -> bool {
+    env.storage().persistent().has(&key)
+}
+
+/// Replaces the guardian set and discards any recovery in progress, so a
+/// removed guardian's vote can never count.
+fn write_guardians(env: &Env, owner: &Address, guardians: &Vec<Address>) {
+    set_persistent(env, &DataKey::Guardians(owner.clone()), guardians);
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Recovery(owner.clone()));
+    GuardianSetUpdated {
+        owner: owner.clone(),
+        guardians: guardians.clone(),
+    }
+    .publish(env);
+}
+
+/// A recovery target must be an address this contract knows nothing about, so
+/// recovery never overwrites somebody else's state.
+fn require_fresh_target(env: &Env, new_owner: &Address) -> Result<(), Error> {
+    if *new_owner == env.current_contract_address()
+        || has_key(env, DataKey::Policy(new_owner.clone()))
+        || has_key(env, DataKey::Guardians(new_owner.clone()))
+        || has_key(env, DataKey::Beneficiaries(new_owner.clone()))
+        || has_key(env, DataKey::StrictAllowlist(new_owner.clone()))
+        || has_key(env, DataKey::Frozen(new_owner.clone()))
+        || has_key(env, DataKey::RecoveredTo(new_owner.clone()))
+    {
+        return Err(Error::InvalidRecoveryTarget);
+    }
+    Ok(())
+}
+
+/// Moves one persistent entry to the recovered owner's key, if it exists.
+fn copy_entry(env: &Env, from: DataKey, to: DataKey) {
+    let value: Option<soroban_sdk::Val> = env.storage().persistent().get(&from);
+    if let Some(value) = value {
+        set_persistent(env, &to, &value);
+    }
+}
+
+/// Whether `caller` is the current successor of `owner` through recovery.
+fn is_successor(env: &Env, owner: &Address, caller: &Address) -> bool {
+    let mut current = owner.clone();
+    // Targets are always fresh addresses, so the chain cannot loop.
+    while let Some(next) = env
+        .storage()
+        .persistent()
+        .get::<_, Address>(&DataKey::RecoveredTo(current))
+    {
+        if next == *caller {
+            return true;
+        }
+        current = next;
+    }
+    false
 }
 
 #[contract]
@@ -544,6 +781,20 @@ impl TellaPolicyContract {
             return Err(Error::InvalidPolicy);
         }
 
+        // With a multi-guardian set, naming a guardian here replaces the set and
+        // `None` leaves it alone: updating caps must not silently drop guardians.
+        let guardian = if has_key(&env, DataKey::Guardians(owner.clone())) {
+            match guardian {
+                Some(g) => {
+                    write_guardians(&env, &owner, &soroban_sdk::vec![&env, g.clone()]);
+                    Some(g)
+                }
+                None => read_guardians(&env, &owner).first(),
+            }
+        } else {
+            guardian
+        };
+
         let policy = SpendPolicy {
             max_single,
             daily_limit,
@@ -568,6 +819,7 @@ impl TellaPolicyContract {
     }
 
     /// Rotates or clears `owner`'s panic-freeze guardian without rewriting existing spend caps.
+    /// If a multi-guardian set exists, this replaces the whole set.
     pub fn set_guardian(
         env: Env,
         owner: Address,
@@ -582,6 +834,14 @@ impl TellaPolicyContract {
             .unwrap_or_else(default_policy);
         policy.guardian = guardian.clone();
 
+        if has_key(&env, DataKey::Guardians(owner.clone())) {
+            let mut set = Vec::new(&env);
+            if let Some(g) = guardian.clone() {
+                set.push_back(g);
+            }
+            write_guardians(&env, &owner, &set);
+        }
+
         set_persistent(&env, &DataKey::Policy(owner.clone()), &policy);
         bump_instance(&env);
 
@@ -589,21 +849,185 @@ impl TellaPolicyContract {
         Ok(())
     }
 
+    /// Sets `owner`'s guardian set (max 3, distinct, not the owner). Any one of
+    /// them can freeze; two can propose recovery. An empty set removes them all.
+    pub fn set_guardians(env: Env, owner: Address, guardians: Vec<Address>) -> Result<(), Error> {
+        owner.require_auth();
+
+        if guardians.len() > MAX_GUARDIANS {
+            return Err(Error::InvalidGuardians);
+        }
+        for (i, guardian) in guardians.iter().enumerate() {
+            if guardian == owner || guardians.first_index_of(&guardian) != Some(i as u32) {
+                return Err(Error::InvalidGuardians);
+            }
+        }
+        if has_key(&env, DataKey::RecoveredTo(owner.clone())) {
+            return Err(Error::AlreadyRecovered);
+        }
+
+        // `SpendPolicy::guardian` mirrors the first entry for older readers.
+        let mut policy = Self::get_policy(env.clone(), owner.clone());
+        policy.guardian = guardians.first();
+        set_persistent(&env, &DataKey::Policy(owner.clone()), &policy);
+        write_guardians(&env, &owner, &guardians);
+        bump_instance(&env);
+        Ok(())
+    }
+
+    pub fn get_guardians(env: Env, owner: Address) -> Vec<Address> {
+        read_guardians(&env, &owner)
+    }
+
+    /// Records `guardian`'s vote to recover `owner` to `new_owner`. When two
+    /// guardians name the same address, the 48h timelock starts. Each guardian
+    /// has one vote, so a single guardian cannot override or block the others.
+    pub fn propose_recovery(
+        env: Env,
+        owner: Address,
+        guardian: Address,
+        new_owner: Address,
+    ) -> Result<(), Error> {
+        guardian.require_auth();
+        require_not_paused(&env)?;
+
+        if has_key(&env, DataKey::RecoveredTo(owner.clone())) {
+            return Err(Error::AlreadyRecovered);
+        }
+        let guardians = read_guardians(&env, &owner);
+        if !guardians.contains(&guardian) {
+            return Err(Error::Unauthorized);
+        }
+        if guardians.len() < RECOVERY_THRESHOLD {
+            return Err(Error::InvalidGuardians);
+        }
+        if new_owner == owner || guardians.contains(&new_owner) {
+            return Err(Error::InvalidRecoveryTarget);
+        }
+        require_fresh_target(&env, &new_owner)?;
+
+        let now = env.ledger().timestamp();
+        let empty = RecoveryProposal {
+            votes: Vec::new(&env),
+            new_owner: None,
+            execute_after: 0,
+        };
+        let mut proposal = Self::get_recovery(env.clone(), owner.clone()).unwrap_or(empty.clone());
+        if proposal.new_owner.is_some() {
+            if now <= proposal.execute_after.saturating_add(RECOVERY_EXPIRY_SECS) {
+                return Err(Error::RecoveryPending);
+            }
+            proposal = empty;
+        }
+
+        if let Some(i) = proposal.votes.iter().position(|v| v.guardian == guardian) {
+            proposal.votes.remove(i as u32);
+        }
+        proposal.votes.push_back(RecoveryVote {
+            guardian: guardian.clone(),
+            new_owner: new_owner.clone(),
+        });
+        let agreeing = proposal
+            .votes
+            .iter()
+            .filter(|v| v.new_owner == new_owner)
+            .count();
+        if agreeing >= RECOVERY_THRESHOLD as usize {
+            proposal.new_owner = Some(new_owner.clone());
+            proposal.execute_after = now
+                .checked_add(RECOVERY_DELAY_SECS)
+                .ok_or(Error::Overflow)?;
+        }
+
+        set_persistent(&env, &DataKey::Recovery(owner.clone()), &proposal);
+        bump_instance(&env);
+
+        RecoveryProposed {
+            owner,
+            guardian,
+            new_owner,
+            execute_after: proposal.execute_after,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Discards the recovery votes and timelock. Owner only, and available while
+    /// frozen or paused.
+    pub fn cancel_recovery(env: Env, owner: Address) -> Result<(), Error> {
+        owner.require_auth();
+
+        let key = DataKey::Recovery(owner.clone());
+        if !env.storage().persistent().has(&key) {
+            return Err(Error::NoRecoveryPending);
+        }
+        env.storage().persistent().remove(&key);
+        bump_instance(&env);
+
+        RecoveryCancelled { owner }.publish(&env);
+        Ok(())
+    }
+
+    /// Completes a matured recovery. The new address must sign, proving it
+    /// exists. It inherits the policy, guardians, allowlist, daily spend and
+    /// control of escrowed holds; the old address is frozen for good.
+    /// Delegations are not carried over.
+    pub fn execute_recovery(env: Env, owner: Address) -> Result<(), Error> {
+        require_not_paused(&env)?;
+
+        let proposal =
+            Self::get_recovery(env.clone(), owner.clone()).ok_or(Error::NoRecoveryPending)?;
+        let new_owner = proposal.new_owner.ok_or(Error::NoRecoveryPending)?;
+        new_owner.require_auth();
+
+        let now = env.ledger().timestamp();
+        if now < proposal.execute_after {
+            return Err(Error::RecoveryStillLocked);
+        }
+        if now > proposal.execute_after.saturating_add(RECOVERY_EXPIRY_SECS) {
+            return Err(Error::NoRecoveryPending);
+        }
+        require_fresh_target(&env, &new_owner)?;
+
+        let (old, new) = (owner.clone(), new_owner.clone());
+        copy_entry(&env, DataKey::Policy(old.clone()), DataKey::Policy(new.clone()));
+        copy_entry(&env, DataKey::Guardians(old.clone()), DataKey::Guardians(new.clone()));
+        copy_entry(
+            &env,
+            DataKey::Beneficiaries(old.clone()),
+            DataKey::Beneficiaries(new.clone()),
+        );
+        copy_entry(
+            &env,
+            DataKey::StrictAllowlist(old.clone()),
+            DataKey::StrictAllowlist(new.clone()),
+        );
+        copy_entry(&env, DataKey::DailySpend(old.clone()), DataKey::DailySpend(new.clone()));
+
+        set_persistent(&env, &DataKey::Frozen(old.clone()), &true);
+        set_persistent(&env, &DataKey::RecoveredTo(old.clone()), &new);
+        env.storage().persistent().remove(&DataKey::Recovery(old));
+        bump_instance(&env);
+
+        OwnerRecovered { owner, new_owner }.publish(&env);
+        Ok(())
+    }
+
+    pub fn get_recovery(env: Env, owner: Address) -> Option<RecoveryProposal> {
+        env.storage().persistent().get(&DataKey::Recovery(owner))
+    }
+
+    pub fn get_recovered_to(env: Env, owner: Address) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::RecoveredTo(owner))
+    }
+
     /// Freezes outbound transfers and pending hold releases for `owner`.
-    /// Callable by `owner` OR `owner`'s registered panic-freeze `guardian`.
+    /// Callable by `owner` OR any of `owner`'s panic-freeze guardians.
     pub fn freeze(env: Env, owner: Address, caller: Address) -> Result<(), Error> {
         caller.require_auth();
 
-        if caller != owner {
-            let policy: SpendPolicy = env
-                .storage()
-                .persistent()
-                .get(&DataKey::Policy(owner.clone()))
-                .unwrap_or_else(default_policy);
-            match policy.guardian {
-                Some(ref g) if *g == caller => {}
-                _ => return Err(Error::Unauthorized),
-            }
+        if caller != owner && !read_guardians(&env, &owner).contains(&caller) {
+            return Err(Error::Unauthorized);
         }
 
         set_persistent(&env, &DataKey::Frozen(owner.clone()), &true);
@@ -616,6 +1040,9 @@ impl TellaPolicyContract {
     /// Lifts a freeze on `owner`. Strictly owner-only — a guardian can never unfreeze.
     pub fn unfreeze(env: Env, owner: Address) -> Result<(), Error> {
         owner.require_auth();
+        if has_key(&env, DataKey::RecoveredTo(owner.clone())) {
+            return Err(Error::AlreadyRecovered);
+        }
 
         set_persistent(&env, &DataKey::Frozen(owner.clone()), &false);
         bump_instance(&env);
@@ -624,8 +1051,117 @@ impl TellaPolicyContract {
         Ok(())
     }
 
+    /// Adds `beneficiary` to `owner`'s allowlist. While strict mode is on the
+    /// entry only counts after the timelock, so a stolen signing session cannot
+    /// trust its own address and drain to it at once. Re-adding is a no-op.
+    pub fn add_beneficiary(env: Env, owner: Address, beneficiary: Address) -> Result<(), Error> {
+        owner.require_auth();
+
+        let mut list = read_beneficiaries(&env, &owner);
+        if list.iter().any(|b| b.address == beneficiary) {
+            return Ok(());
+        }
+        if list.len() >= MAX_BENEFICIARIES {
+            return Err(Error::TooManyBeneficiaries);
+        }
+
+        let now = env.ledger().timestamp();
+        let active_at = if is_strict(&env, &owner) {
+            let delay = strict_delay(&Self::get_policy(env.clone(), owner.clone()));
+            now.checked_add(delay).ok_or(Error::Overflow)?
+        } else {
+            now
+        };
+        list.push_back(Beneficiary {
+            address: beneficiary.clone(),
+            active_at,
+        });
+        set_persistent(&env, &DataKey::Beneficiaries(owner.clone()), &list);
+        bump_instance(&env);
+
+        BeneficiaryAdded {
+            owner,
+            beneficiary,
+            active_at,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Removes `beneficiary` immediately, including one still waiting out its
+    /// timelock. Removing an unknown address is a no-op.
+    pub fn remove_beneficiary(
+        env: Env,
+        owner: Address,
+        beneficiary: Address,
+    ) -> Result<(), Error> {
+        owner.require_auth();
+
+        let mut list = read_beneficiaries(&env, &owner);
+        let Some(index) = list.iter().position(|b| b.address == beneficiary) else {
+            return Ok(());
+        };
+        list.remove(index as u32);
+        set_persistent(&env, &DataKey::Beneficiaries(owner.clone()), &list);
+        bump_instance(&env);
+
+        BeneficiaryRemoved { owner, beneficiary }.publish(&env);
+        Ok(())
+    }
+
+    /// Whether `beneficiary` is allowlisted and past any timelock.
+    pub fn is_beneficiary(env: Env, owner: Address, beneficiary: Address) -> bool {
+        is_trusted(&env, &owner, &beneficiary)
+    }
+
+    /// Every entry, including those still waiting out their timelock.
+    pub fn get_beneficiaries(env: Env, owner: Address) -> Vec<Beneficiary> {
+        read_beneficiaries(&env, &owner)
+    }
+
+    /// Turns strict allowlist mode on (immediately) or off (after the timelock).
+    /// Enabling again cancels a pending disable.
+    pub fn set_strict_allowlist(env: Env, owner: Address, enabled: bool) -> Result<(), Error> {
+        owner.require_auth();
+
+        let key = DataKey::StrictAllowlist(owner.clone());
+        let now = env.ledger().timestamp();
+        let effective_at = if enabled {
+            set_persistent(&env, &key, &0u64);
+            now
+        } else if is_strict(&env, &owner) {
+            let pending: u64 = env.storage().persistent().get(&key).unwrap_or(0);
+            // A second request must not push the date back.
+            let disable_at = if pending > 0 {
+                pending
+            } else {
+                let delay = strict_delay(&Self::get_policy(env.clone(), owner.clone()));
+                now.checked_add(delay).ok_or(Error::Overflow)?
+            };
+            set_persistent(&env, &key, &disable_at);
+            disable_at
+        } else {
+            env.storage().persistent().remove(&key);
+            now
+        };
+        bump_instance(&env);
+
+        StrictAllowlistUpdated {
+            owner,
+            enabled,
+            effective_at,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn is_strict_allowlist(env: Env, owner: Address) -> bool {
+        is_strict(&env, &owner)
+    }
+
     /// Executes a policy-checked USDC transfer, or escrows it in a timelocked hold when
-    /// `amount >= policy.hold_threshold`.
+    /// `amount >= policy.hold_threshold`, or when strict allowlist mode is on and
+    /// `to` is not a trusted beneficiary.
     pub fn send_or_hold(
         env: Env,
         owner: Address,
@@ -678,7 +1214,8 @@ impl TellaPolicyContract {
 
         let token_client = token::Client::new(&env, &token_id);
 
-        if policy.hold_threshold > 0 && amount >= policy.hold_threshold {
+        let unlisted = is_blocked_by_allowlist(&env, &owner, &to);
+        if unlisted || (policy.hold_threshold > 0 && amount >= policy.hold_threshold) {
             let hold_id: u64 = env
                 .storage()
                 .instance()
@@ -687,9 +1224,12 @@ impl TellaPolicyContract {
             let next_id = hold_id.checked_add(1).ok_or(Error::Overflow)?;
             env.storage().instance().set(&DataKey::NextHoldId, &next_id);
 
-            let release_at = now
-                .checked_add(policy.hold_duration_secs)
-                .ok_or(Error::Overflow)?;
+            let duration = if unlisted {
+                strict_delay(&policy)
+            } else {
+                policy.hold_duration_secs
+            };
+            let release_at = now.checked_add(duration).ok_or(Error::Overflow)?;
 
             let hold = HeldTransfer {
                 id: hold_id,
@@ -761,6 +1301,10 @@ impl TellaPolicyContract {
             if policy.max_single > 0 && item.amount > policy.max_single {
                 return Err(Error::ExceedsSingleLimit);
             }
+            // A batch has no hold path, so strict mode refuses instead.
+            if is_blocked_by_allowlist(&env, &owner, &item.to) {
+                return Err(Error::RecipientNotAllowed);
+            }
             total = total.checked_add(item.amount).ok_or(Error::Overflow)?;
         }
 
@@ -804,6 +1348,7 @@ impl TellaPolicyContract {
 
     /// Read-only dry-run simulator predicting whether `amount` would execute
     /// immediately, trigger a timelocked hold, or be rejected by policy/freeze.
+    /// It takes no recipient, so it cannot predict a strict-allowlist hold.
     pub fn simulate_send(env: Env, owner: Address, amount: i128) -> Result<SendResult, Error> {
         require_not_paused(&env)?;
         if amount <= 0 {
@@ -883,7 +1428,8 @@ impl TellaPolicyContract {
         Ok(())
     }
 
-    /// Cancels an active escrowed hold and refunds the USDC back to `owner`.
+    /// Cancels an active escrowed hold and refunds the USDC back to `owner`,
+    /// which after a recovery is the new address rather than the old one.
     /// Intentionally permitted even while frozen or paused so owners can always
     /// reclaim escrowed funds safely.
     pub fn cancel_hold(env: Env, owner: Address, hold_id: u64) -> Result<(), Error> {
@@ -896,7 +1442,10 @@ impl TellaPolicyContract {
             .get(&hold_key)
             .ok_or(Error::HoldNotFound)?;
 
-        if hold.owner != owner {
+        if has_key(&env, DataKey::RecoveredTo(owner.clone())) {
+            return Err(Error::AlreadyRecovered);
+        }
+        if hold.owner != owner && !is_successor(&env, &hold.owner, &owner) {
             return Err(Error::Unauthorized);
         }
         if hold.status != HoldStatus::Holding {
@@ -1292,6 +1841,11 @@ impl TellaPolicyContract {
         if !delegate_policy.allowed_recipients.is_empty()
             && !delegate_policy.allowed_recipients.contains(&to)
         {
+            return Err(Error::RecipientNotAllowed);
+        }
+
+        // A delegate never gets around the owner's strict allowlist.
+        if is_blocked_by_allowlist(&env, &owner, &to) {
             return Err(Error::RecipientNotAllowed);
         }
 

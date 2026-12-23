@@ -2,7 +2,7 @@ import type { tellaUser } from "@/lib/supabase/types";
 import { resolveSpendableUsdc, type SpendableUsdc } from "@/lib/wallet/stellar";
 import { sumSentUsdcSince } from "@/lib/transactions/repository";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
-import { sumHeldUsdc } from "@/lib/held_sends/repository";
+import { summarizeHeldUsdc } from "@/lib/held_sends/repository";
 
 /**
  * Spending guards for the send path.
@@ -231,7 +231,7 @@ export async function checkSendLimits({
   let usdc: SpendableUsdc | null;
   let alreadySent: number;
   let limits: ResolvedLimits;
-  let held: number;
+  let held: { total: number; escrowed: number };
   try {
     // Resolving the user's caps joins the existing pair rather than running
     // before them, so per-user limits cost no extra round trip. The
@@ -242,7 +242,7 @@ export async function checkSendLimits({
       resolveSpendableUsdc(user.wallet_address),
       sumSentUsdcSince(user.id, DAILY_WINDOW_HOURS),
       resolveLimits(user.id),
-      sumHeldUsdc(user.id, excludeHeldSendId),
+      summarizeHeldUsdc(user.id, excludeHeldSendId),
     ]);
   } catch (err) {
     // Fails CLOSED. If we can't establish that a send is within limits, we
@@ -281,7 +281,7 @@ export async function checkSendLimits({
   // A hold released across the boundary is briefly counted twice, once as
   // reserved and once as sent. That double-count is conservative in the safe
   // direction, so it is documented rather than papered over.
-  const committed = alreadySent + held;
+  const committed = alreadySent + held.total;
 
   if (committed + requested > limits.daily) {
     return {
@@ -295,7 +295,8 @@ export async function checkSendLimits({
     };
   }
 
-  const spendable = usdc.available - held;
+  // On-chain escrow is already gone from the balance.
+  const spendable = usdc.available - (held.total - held.escrowed);
   if (requested > spendable) {
     return {
       ok: false,
