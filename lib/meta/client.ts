@@ -1,5 +1,7 @@
 import type { Choice } from "@/lib/agent/menus";
 
+import { buildSendComposerFlowPayload } from "@/lib/meta/flows";
+
 const GRAPH_API_VERSION = "v21.0";
 
 interface SendWhatsAppMessageArgs {
@@ -326,5 +328,26 @@ export async function sendWhatsAppLink({
       },
     },
     "link cta",
+  );
+}
+
+/**
+ * Opens the WhatsApp Flows send composer (#85). Returns null without sending
+ * when META_WHATSAPP_SEND_FLOW_ID is not set, so callers can fall back to the
+ * guided text send.
+ */
+export async function sendSendComposerFlow({
+  to,
+  flowToken,
+}: {
+  to: string;
+  flowToken: string;
+}): Promise<string | null> {
+  const flowId = process.env.META_WHATSAPP_SEND_FLOW_ID?.trim();
+  if (!flowId) return null;
+  return postToGraph(
+    normalizeRecipient(to),
+    buildSendComposerFlowPayload({ flowId, flowToken }),
+    "send composer flow",
   );
 }

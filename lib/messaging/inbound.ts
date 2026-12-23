@@ -1,5 +1,6 @@
 import type { tellaUser } from "@/lib/supabase/types";
 import { handleIncomingMessage, type HandlerResult } from "@/lib/agent/handler";
+import type { ComposerSendFields } from "@/lib/meta/flows";
 import { findOrCreateUser, findOrCreateTelegramUser, findUserById } from "@/lib/users/repository";
 import { findChannel } from "./channels";
 import { claimMessage, releaseMessage, type MessageProvider } from "./processed-messages";
@@ -52,6 +53,12 @@ export interface InboundMessage {
    * strictly rejected to uphold per-account isolation.
    */
   chatType?: string | null;
+  /**
+   * A completed in-chat composer (a WhatsApp Flow `nfm_reply`, #85): the
+   * recipient and amount as fields, so they are validated as such instead of
+   * being re-read from prose. `text` still carries a plain summary.
+   */
+  structuredSend?: ComposerSendFields | null;
 }
 
 /**
@@ -197,6 +204,7 @@ async function process(message: InboundMessage, deps: InboundDeps): Promise<void
       text: message.text,
       isNew,
       origin: provider.id,
+      ...(message.structuredSend ? { structuredSend: message.structuredSend } : {}),
     });
   } catch (err) {
     console.error("[inbound] agent error", { provider: provider.id, userId: user.id, err });

@@ -1,0 +1,53 @@
+{
+  "version": "5.0",
+  "screens": [
+    {
+      "id": "COMPOSE",
+      "title": "Send USDC",
+      "terminal": true,
+      "success": true,
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "compose",
+            "children": [
+              {
+                "type": "TextInput",
+                "name": "recipient",
+                "label": "Recipient",
+                "input-type": "text",
+                "required": true,
+                "helper-text": "Phone number with country code, a saved name, or a G… Stellar address"
+              },
+              {
+                "type": "TextInput",
+                "name": "amount",
+                "label": "Amount (USDC)",
+                "input-type": "number",
+                "required": true,
+                "helper-text": "For example 25 or 12.50"
+              },
+              {
+                "type": "TextBody",
+                "text": "You'll confirm with your PIN or Face ID before anything is sent."
+              },
+              {
+                "type": "Footer",
+                "label": "Continue",
+                "on-click-action": {
+                  "name": "complete",
+                  "payload": {
+                    "recipient": "${form.recipient}",
+                    "amount": "${form.amount}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

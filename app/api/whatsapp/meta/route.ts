@@ -2,6 +2,7 @@ import { NextResponse, after } from "next/server";
 import crypto from "node:crypto";
 import { handleInbound } from "@/lib/messaging/inbound";
 import { allowUnsignedWebhooks, redactNumber } from "@/lib/whatsapp/signature-policy";
+import { composerSummary, parseComposerReply, type ComposerSendFields } from "@/lib/meta/flows";
 
 // The reply is composed inside after(), past the 200 the provider already
 // has. Without an explicit ceiling that background work runs on the platform
@@ -99,6 +100,7 @@ export async function POST(request: Request) {
           text: msg.text,
           messageId: msg.messageId,
           profileName: msg.profileName,
+          ...(msg.structuredSend ? { structuredSend: msg.structuredSend } : {}),
         });
       } catch (err) {
         console.error("[meta] inbound failed", { id: msg.messageId, err });
@@ -130,6 +132,7 @@ interface IncomingMessage {
   text: string;
   messageId: string;
   profileName?: string;
+  structuredSend?: ComposerSendFields;
 }
 
 interface MetaWebhookPayload {
@@ -148,6 +151,7 @@ interface MetaWebhookPayload {
             type?: string;
             button_reply?: { id?: string; title?: string };
             list_reply?: { id?: string; title?: string };
+            nfm_reply?: { name?: string; body?: string; response_json?: string };
           };
         }>;
       };
@@ -176,6 +180,24 @@ function extractTextMessages(payload: MetaWebhookPayload): IncomingMessage[] {
 
         // Tapped quick-reply button or list row — route its title through
         // the same classifier as typed text (mirrors Twilio's ButtonText).
+        // A submitted WhatsApp Flow (#85). Its fields go through as fields; a
+        // malformed response is dropped rather than guessed at.
+        if (m.type === "interactive" && m.interactive?.type === "nfm_reply") {
+          const fields = parseComposerReply(m.interactive.nfm_reply);
+          if (fields) {
+            out.push({
+              fromE164: m.from,
+              text: composerSummary(fields),
+              messageId: m.id,
+              profileName: profile,
+              structuredSend: fields,
+            });
+          } else {
+            console.warn("[meta] unreadable flow response dropped", { id: m.id });
+          }
+          continue;
+        }
+
         if (m.type === "interactive") {
           const title =
             m.interactive?.button_reply?.title ??

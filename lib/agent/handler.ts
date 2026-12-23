@@ -62,6 +62,7 @@ import {
 } from "@/lib/security/reset-tokens";
 import { recordAuthAttempt, formatRetryAfter } from "@/lib/auth/rate-limit";
 import { classifyRecipient, type ParsedSendIntent } from "@/lib/agent/parse-send";
+import { composerSendIntent, type ComposerSendFields } from "@/lib/meta/flows";
 import { mapDecodedSend } from "@/lib/agent/map-decoded-send";
 import { decode, decodeFollowUp, SendamUnavailableError } from "@/lib/sendam-ai/client";
 import { fastPathDecode, stripCommandPrefix } from "@/lib/agent/fast-path";
@@ -140,6 +141,8 @@ interface IncomingMessage {
    * started in rather than to WhatsApp by default.
    */
   origin?: MessageProvider;
+  /** A completed WhatsApp Flows send composer (#85); see lib/meta/flows.ts. */
+  structuredSend?: ComposerSendFields;
 }
 
 export interface HandlerResult {
@@ -208,6 +211,15 @@ export async function handleIncomingMessage(
         "(Just reply with your name)",
       ].join("\n"),
     };
+  }
+
+  // A submitted send composer carries fields, not prose. Checked before the
+  // name step so its summary text is never taken as a name.
+  if (message.structuredSend) {
+    if (user.onboarding_step === "awaiting_name") {
+      return { reply: "Let's finish setting you up first. What should I call you?" };
+    }
+    return handleComposerSend(user, origin, message.structuredSend);
   }
 
   if (user.onboarding_step === "awaiting_name") {
@@ -1593,6 +1605,21 @@ async function handleSendFlowResponse({
     recipient: slots.recipient ?? carried.recipient ?? null,
     pendingId: pending.id,
   });
+}
+
+/**
+ * A WhatsApp Flows composer submission (#85). Validated with the guided send's
+ * strict rules, then handed to startSendFlow — the one place that resolves the
+ * recipient, applies limits and issues the /confirm/[token] link.
+ */
+async function handleComposerSend(
+  user: tellaUser,
+  origin: MessageProvider,
+  fields: ComposerSendFields,
+): Promise<HandlerResult> {
+  const result = composerSendIntent(fields);
+  if (!result.ok) return { reply: result.reply };
+  return startSendFlow({ user, intent: result.intent, origin });
 }
 
 async function startSendFlow({
