@@ -93,7 +93,7 @@ jobs:
 
       - name: Attest SEP-55 SLSA build provenance for WASM artifacts
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             target/wasm32v1-none/release/tella_policy.wasm
