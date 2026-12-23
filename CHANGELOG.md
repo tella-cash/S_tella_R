@@ -15,6 +15,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the configured USDC asset, and is covered by unit tests.
 - `/api/cron/cleanup?dryRun=true` previews a purge, and every run reports exact
   per-table row counts, a total and any failed tables.
+- Live Stellar ledger badge in the site footer
+  (`Stellar Mainnet · Protocol 30 · Ledger #…`), read lazily from
+  `/api/health/stellar` and linking to it, with a fixed size so a slow or
+  offline RPC never shifts the layout.
 - A refused send now says whether the wallet is still activating or not yet
   set up, and what to do about it.
 - `/status` chat command: network, linked Telegram username, truncated

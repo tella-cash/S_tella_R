@@ -1,6 +1,7 @@
 import Link from "next/link";
 import Image from "next/image";
 import { BrandMark } from "@/components/ui/brand-mark";
+import { StellarLedgerBadge } from "@/components/layout/stellar-ledger-badge";
 import { SITE } from "@/lib/data/site";
 import testnetManifest from "@/.deployments/testnet.json";
 import mainnetManifest from "@/.deployments/mainnet.json";
@@ -105,9 +106,9 @@ export function Footer() {
             © {new Date().getFullYear()} {SITE.legalName}. All rights reserved.
           </span>
           <div className="flex flex-wrap items-center gap-4 font-mono text-xs">
-            <span>
-              {SITE.isMainnet ? "Stellar Mainnet" : "Stellar Testnet MVP"}
-            </span>
+            <StellarLedgerBadge
+              networkLabel={SITE.isMainnet ? "Stellar Mainnet" : "Stellar Testnet MVP"}
+            />
             {explorerContractUrl && contractId && (
               <a
                 href={explorerContractUrl}
