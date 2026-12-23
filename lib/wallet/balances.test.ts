@@ -82,6 +82,66 @@ const CHECKS: Check[] = [
     "a whole number stays whole",
     () => classifyBalances([{ ...REAL_USDC, balance: "12.0000000" }], USDC)[0].amount === "12",
   ],
+  // Edge cases (#2): spoofed issuers, multi-trustline accounts, zero and odd values.
+  [
+    "an issuer that differs only by case is a different issuer",
+    () => classifyBalances([{ ...REAL_USDC, asset_issuer: USDC.issuer.toLowerCase() }], USDC).length === 0,
+  ],
+  [
+    "an issuer with surrounding whitespace is not treated as the real issuer",
+    () => classifyBalances([{ ...REAL_USDC, asset_issuer: ` ${USDC.issuer} ` }], USDC).length === 0,
+  ],
+  [
+    "a lowercase \"usdc\" code from the real issuer is not USDC",
+    () => classifyBalances([{ ...REAL_USDC, asset_code: "usdc" }], USDC).length === 0,
+  ],
+  [
+    "a USDC line with no issuer is never surfaced",
+    () => classifyBalances([{ asset_type: "credit_alphanum4", asset_code: "USDC", balance: "5.0000000" }], USDC).length === 0,
+  ],
+  [
+    "a 12-character lookalike code (USDCX) from the real issuer is not surfaced",
+    () => classifyBalances([{ ...REAL_USDC, asset_type: "credit_alphanum12", asset_code: "USDCX" }], USDC).length === 0,
+  ],
+  [
+    "many trustlines with several spoofed USDC issuers: only XLM and the real USDC show, in order",
+    () => {
+      const spoofs: RawBalanceLine[] = [1, 2, 3].map((n) => ({
+        ...SCAM_USDC,
+        asset_issuer: SCAM_USDC.asset_issuer!.replace("SCAM", `SCM${n}`),
+      }));
+      const out = classifyBalances([...spoofs, OTHER_ASSET, NATIVE, REAL_USDC, SCAM_USDC], USDC);
+      return out.length === 2 && out[0].symbol === "XLM" && out[1].symbol === "USDC" && out[1].amount === "10";
+    },
+  ],
+  [
+    "the real USDC line keeps its own amount when a spoof with a larger balance comes first",
+    () => {
+      const out = classifyBalances([SCAM_USDC, { ...REAL_USDC, balance: "0.0000001" }], USDC);
+      return out.length === 1 && out[0].amount === "1e-7";
+    },
+  ],
+  [
+    "a zero native balance formats as \"0\"",
+    () => classifyBalances([{ ...NATIVE, balance: "0.0000000" }], USDC)[0].amount === "0",
+  ],
+  [
+    "a negative or non-numeric balance formats as \"0\", never a negative or NaN string",
+    () =>
+      classifyBalances([{ ...REAL_USDC, balance: "-1.0000000" }], USDC)[0].amount === "0" &&
+      classifyBalances([{ ...REAL_USDC, balance: "not-a-number" }], USDC)[0].amount === "0",
+  ],
+  [
+    "a balance with surrounding whitespace still parses",
+    () => classifyBalances([{ ...REAL_USDC, balance: " 7.2500000 " }], USDC)[0].amount === "7.25",
+  ],
+  [
+    "a large balance stays a finite, positive number",
+    () => {
+      const amount = classifyBalances([{ ...REAL_USDC, balance: "922337203685.4775807" }], USDC)[0].amount;
+      return Number.isFinite(Number(amount)) && Number(amount) > 9e11;
+    },
+  ],
 ];
 
 let passed = 0;

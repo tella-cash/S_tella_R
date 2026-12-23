@@ -50,6 +50,35 @@ const CHECKS: Check[] = [
   ["rejects >7 decimals", () => throws(() => usdcToStroops("1.00000001"))],
   ["rejects negative amounts", () => throws(() => usdcToStroops("-5"))],
   ["rejects non-numeric strings", () => throws(() => usdcToStroops("abc"))],
+  // Edge cases (#2): whitespace, zero, and values past Number.MAX_SAFE_INTEGER.
+  ["trims surrounding whitespace", () => usdcToStroops("  25  ") === BigInt(250_000_000)],
+  ["trims tabs and newlines", () => usdcToStroops("\t1.5\n") === BigInt(15_000_000)],
+  ["rejects whitespace inside the number", () => throws(() => usdcToStroops("1 000"))],
+  ["rejects an empty or blank amount", () => throws(() => usdcToStroops("")) && throws(() => usdcToStroops("   "))],
+  ["zero converts to 0n", () => usdcToStroops("0") === BigInt(0)],
+  ["zero with seven decimals converts to 0n", () => usdcToStroops("0.0000000") === BigInt(0)],
+  ["leading zeros do not change the value", () => usdcToStroops("007.5") === BigInt(75_000_000)],
+  [
+    "keeps exact precision just past Number.MAX_SAFE_INTEGER stroops",
+    () => {
+      // 9007199254740993 stroops = MAX_SAFE_INTEGER + 2, which a Number cannot hold.
+      const stroops = usdcToStroops("900719925.4740993");
+      return stroops === BigInt("9007199254740993") && stroops > BigInt(Number.MAX_SAFE_INTEGER);
+    },
+  ],
+  [
+    "converts the int64 maximum (922337203685.4775807 USDC) exactly",
+    () => usdcToStroops("922337203685.4775807") === BigInt("9223372036854775807"),
+  ],
+  [
+    "a large whole amount keeps its last stroop digit",
+    () => usdcToStroops("100000000000.0000001") === BigInt("1000000000000000001"),
+  ],
+  [
+    "rejects exponent, signed, thousands-separated and dangling-dot forms",
+    () =>
+      ["1e3", "+5", "1,000", "1.", ".5", "0x10"].every((amount) => throws(() => usdcToStroops(amount))),
+  ],
   [
     "resolves deployed testnet contract ID from .deployments/testnet.json when override is unset",
     () =>
