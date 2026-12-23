@@ -14,6 +14,14 @@ import {
 import { DelegatePolicyPanel } from "@/app/demo/delegate-policy-panel";
 import { DepositQr } from "@/components/demo/deposit-qr";
 import { SetPolicyPanel } from "@/app/demo/set-policy-panel";
+import { LiveRegion } from "@/components/ui/live-region";
+
+/**
+ * Visible focus for text fields. The global rule in globals.css covers links
+ * and buttons; text fields get a ring instead, so a field that is only
+ * outlined by a border-colour change is never the only cue.
+ */
+const FIELD_FOCUS = "focus-visible:ring-2 focus-visible:ring-blue-600/40";
 
 const EMPTY_WALLETS: WalletOption[] = [];
 let cachedClientWallets: WalletOption[] | null = null;
@@ -84,6 +92,20 @@ export function DemoClient({
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<SandboxResult | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  // One sentence per moment, for screen readers. The visible UI already shows
+  // all of this; without a live region none of it is spoken, because focus
+  // never moves to it.
+  const connectingName = wallets.find((w) => w.id === connectingId)?.name;
+  const srStatus = connectingId
+    ? `Connecting to ${connectingName ?? "wallet"}…`
+    : loading
+      ? "Querying Stellar RPC…"
+      : copiedField
+        ? "Copied to clipboard."
+        : connected
+          ? `Connected to ${connected.name} on ${connected.network}.`
+          : "";
 
   async function copyText(key: string, value: string) {
     try {
@@ -178,7 +200,7 @@ export function DemoClient({
       <div className="rounded-3xl border border-ink-900/10 bg-white/85 p-6 shadow-sm backdrop-blur-md sm:p-10">
         <div className="flex flex-wrap items-center gap-2.5">
           <span className="inline-flex items-center gap-2 rounded-full border border-emerald-600/20 bg-emerald-50 px-3.5 py-1 text-xs font-semibold text-emerald-800">
-            <span className="h-2 w-2 rounded-full bg-emerald-500" />
+            <span aria-hidden="true" className="h-2 w-2 rounded-full bg-emerald-500" />
             SEP-55 Verified Source · Protocol 30 (&ldquo;Bell&rdquo;)
           </span>
           <span className="inline-flex items-center rounded-full border border-ink-900/10 bg-ink-900/5 px-3 py-1 text-xs font-medium text-ink-700">
@@ -188,7 +210,7 @@ export function DemoClient({
             href="https://github.com/tella-cash/S_tella_R/actions/workflows/ci.yml"
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center rounded-full border border-blue-600/20 bg-blue-50 px-3 py-1 text-xs font-medium text-blue-800 hover:bg-blue-100"
+            className="inline-flex min-h-11 items-center rounded-full border border-blue-600/20 bg-blue-50 px-3 py-1 text-xs font-medium text-blue-800 hover:bg-blue-100"
           >
             SLSA Provenance CI ↗
           </a>
@@ -233,6 +255,8 @@ export function DemoClient({
         </div>
       </div>
 
+      <LiveRegion className="sr-only">{srStatus}</LiveRegion>
+
       {/* Interactive 2-column Workspace */}
       <div className="mt-8 grid gap-6 lg:grid-cols-12">
         {/* Column 1: Stellar Wallets Kit + Seedless Passkey */}
@@ -258,7 +282,7 @@ export function DemoClient({
               value={handle}
               onChange={(e) => setHandle(e.target.value)}
               placeholder="@judge_demo"
-              className="mt-1.5 w-full rounded-xl border border-ink-900/15 bg-surface-50 px-3.5 py-2.5 text-sm font-medium text-ink-900 outline-none focus:border-blue-600"
+              className={`mt-1.5 min-h-11 w-full rounded-xl border border-ink-900/15 bg-surface-50 px-3.5 py-2.5 text-sm font-medium text-ink-900 outline-none focus:border-blue-600 ${FIELD_FOCUS}`}
             />
           </div>
 
@@ -271,7 +295,7 @@ export function DemoClient({
                   type="button"
                   disabled={loading || connectingId !== null}
                   onClick={() => handleConnect(w.id)}
-                  className={`flex w-full items-start justify-between gap-3 rounded-2xl border p-3.5 text-left transition ${
+                  className={`flex min-h-11 w-full items-start justify-between gap-3 rounded-2xl border p-3.5 text-left transition ${
                     w.id === "passkey-demo"
                       ? "border-blue-600/30 bg-blue-50/70 hover:bg-blue-50"
                       : "border-ink-900/10 bg-white hover:border-ink-900/25"
@@ -298,13 +322,17 @@ export function DemoClient({
             })}
           </div>
 
-          {walletError && (
-            <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800">
-              {walletError}
-            </div>
-          )}
+          <LiveRegion>
+            {walletError && (
+              <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800">
+                <span className="sr-only">Error: </span>
+                {walletError}
+              </div>
+            )}
+          </LiveRegion>
 
-          {connected && (
+          <LiveRegion>
+            {connected && (
             <div className="mt-4 rounded-2xl border border-emerald-600/20 bg-emerald-50/70 p-3.5">
               <p className="text-xs font-semibold text-emerald-900">
                 Connected: {connected.name} ({connected.network})
@@ -318,7 +346,8 @@ export function DemoClient({
                 </p>
               )}
             </div>
-          )}
+            )}
+          </LiveRegion>
         </section>
 
         {/* Column 2: Protocol 30 CAP-0084 Muxed Address + Live RPC Proof */}
@@ -345,14 +374,14 @@ export function DemoClient({
                   walletAddress: connected?.publicKey,
                 })
               }
-              className="rounded-full bg-ink-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-ink-800 disabled:opacity-60"
+              className="min-h-11 rounded-full bg-ink-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-ink-800 disabled:opacity-60"
             >
               {loading ? "Querying RPC…" : "Generate W... Address"}
             </button>
           </div>
 
           {result ? (
-            <div className="mt-5 space-y-4">
+            <div className="mt-5 space-y-4" role="region" aria-label="Generated muxed deposit address and live RPC proof">
               <div className="rounded-2xl border border-blue-600/20 bg-blue-50/50 p-4">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold uppercase tracking-wider text-blue-900">
@@ -363,7 +392,8 @@ export function DemoClient({
                     onClick={() =>
                       copyText("muxed", result.muxedDeposit.muxedAddress)
                     }
-                    className="rounded-lg bg-white px-2.5 py-1 text-xs font-semibold text-blue-800 shadow-xs ring-1 ring-blue-600/15"
+                    aria-label={copiedField === "muxed" ? "Copied muxed address" : "Copy muxed W address"}
+                    className="min-h-11 rounded-lg bg-white px-3 py-1 text-xs font-semibold text-blue-800 shadow-xs ring-1 ring-blue-600/15"
                   >
                     {copiedField === "muxed" ? "Copied ✓" : "Copy W..."}
                   </button>
@@ -422,7 +452,7 @@ export function DemoClient({
                           href={result.demoAccount.explorerAccountUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="font-semibold text-blue-700 underline"
+                          className="inline-flex min-h-11 items-center font-semibold text-blue-700 underline"
                         >
                           View Account ↗
                         </a>
@@ -431,7 +461,7 @@ export function DemoClient({
                             href={result.demoAccount.explorerTxUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="font-semibold text-emerald-700 underline"
+                            className="inline-flex min-h-11 items-center font-semibold text-emerald-700 underline"
                           >
                             Friendbot Tx ↗
                           </a>
@@ -471,7 +501,8 @@ export function DemoClient({
                     `pnpm tella status\npnpm tella muxed --user ${handle.trim() || "@judge_demo"}\npnpm tella send --to ${handle.trim() || "@judge_demo"} --usdc 5 --dry-run`,
                   )
                 }
-                className="rounded-md bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/20"
+                aria-label={copiedField === "cli" ? "Copied commands" : "Copy terminal commands"}
+                className="min-h-11 rounded-md bg-white/10 px-3 py-1 text-[11px] font-medium text-white hover:bg-white/20"
               >
                 {copiedField === "cli" ? "Copied ✓" : "Copy commands"}
               </button>
@@ -614,7 +645,7 @@ function MuxedDecoderPanel({ suggestedAddress }: { suggestedAddress: string }) {
           <button
             type="button"
             onClick={() => setInput(suggestedAddress)}
-            className="rounded-lg border border-blue-600/20 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
+            className="min-h-11 rounded-lg border border-blue-600/20 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
           >
             Inspect generated W...
           </button>
@@ -626,13 +657,21 @@ function MuxedDecoderPanel({ suggestedAddress }: { suggestedAddress: string }) {
         value={input}
         onChange={(e) => setInput(e.target.value)}
         placeholder="W..."
+        aria-label="CAP-0084 muxed contract address to decode"
         spellCheck={false}
-        className="mt-3 w-full rounded-xl border border-ink-900/15 bg-surface-50 px-3.5 py-2.5 font-mono text-xs text-ink-900"
+        className={`mt-3 min-h-11 w-full rounded-xl border border-ink-900/15 bg-surface-50 px-3.5 py-2.5 font-mono text-xs text-ink-900 ${FIELD_FOCUS}`}
       />
 
-      {!decoded.ok && decoded.error && (
-        <p className="mt-2 text-xs font-medium text-red-600">{decoded.error}</p>
-      )}
+      <LiveRegion>
+        {!decoded.ok && decoded.error && (
+          <p className="mt-2 text-xs font-medium text-red-600">{decoded.error}</p>
+        )}
+        {decoded.ok && (
+          <p className="sr-only">
+            Decoded. Router contract {decoded.contractId}, muxed ID {decoded.muxedId}.
+          </p>
+        )}
+      </LiveRegion>
 
       {decoded.ok && (
         <div className="mt-4 grid gap-3 sm:grid-cols-2">
@@ -644,7 +683,7 @@ function MuxedDecoderPanel({ suggestedAddress }: { suggestedAddress: string }) {
               href={`https://stellar.expert/explorer/testnet/contract/${decoded.contractId}`}
               target="_blank"
               rel="noopener noreferrer"
-              className="mt-1.5 block break-all font-mono font-semibold text-blue-700 hover:underline"
+              className="mt-1.5 inline-flex min-h-11 items-center break-all font-mono font-semibold text-blue-700 hover:underline"
             >
               {decoded.contractId} ↗
             </a>
@@ -744,9 +783,10 @@ function PolicySimulatorCard({ suggestedAddress }: { suggestedAddress: string })
           value={address}
           onChange={(e) => setAddress(e.target.value)}
           placeholder="G... Stellar address"
+          aria-label="Stellar G address to simulate against"
           spellCheck={false}
           required
-          className="sm:col-span-2 rounded-xl border border-ink-900/15 bg-surface-50 px-3.5 py-2.5 font-mono text-xs text-ink-900"
+          className={`sm:col-span-2 min-h-11 rounded-xl border border-ink-900/15 bg-surface-50 px-3.5 py-2.5 font-mono text-xs text-ink-900 ${FIELD_FOCUS}`}
         />
         <div className="flex gap-2">
           <input
@@ -756,20 +796,27 @@ function PolicySimulatorCard({ suggestedAddress }: { suggestedAddress: string })
             value={amountUsdc}
             onChange={(e) => setAmountUsdc(e.target.value)}
             placeholder="USDC"
+            aria-label="Amount in USDC"
             required
-            className="w-full rounded-xl border border-ink-900/15 bg-surface-50 px-3 py-2.5 text-xs text-ink-900"
+            className={`min-h-11 w-full rounded-xl border border-ink-900/15 bg-surface-50 px-3 py-2.5 text-xs text-ink-900 ${FIELD_FOCUS}`}
           />
           <button
             type="submit"
             disabled={loading}
-            className="shrink-0 rounded-xl bg-ink-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-ink-800 disabled:opacity-50"
+            className="min-h-11 shrink-0 rounded-xl bg-ink-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-ink-800 disabled:opacity-50"
           >
             {loading ? "Simulating..." : "Simulate"}
           </button>
         </div>
       </form>
 
-      {error && <p className="mt-2 text-xs font-medium text-red-600">{error}</p>}
+      <LiveRegion>
+        {loading && <p className="sr-only">Simulating policy against Testnet RPC…</p>}
+        {error && <p className="mt-2 text-xs font-medium text-red-600">{error}</p>}
+        {sim && !loading && (
+          <p className="sr-only">Predicted outcome: {sim.outcome.replaceAll("_", " ").toLowerCase()}.</p>
+        )}
+      </LiveRegion>
 
       {sim && (
         <div className="mt-4 space-y-3 rounded-2xl border border-ink-900/10 bg-surface-50 p-4 text-xs">
@@ -880,13 +927,19 @@ function MuxedWalkthroughCard({ defaultHandle }: { defaultHandle: string }) {
           type="button"
           disabled={loading}
           onClick={runWalkthrough}
-          className="rounded-xl bg-ink-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-ink-800 disabled:opacity-50"
+          className="min-h-11 rounded-xl bg-ink-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-ink-800 disabled:opacity-50"
         >
           {loading ? "Querying Testnet RPC..." : "Run 1-Click Walkthrough"}
         </button>
       </div>
 
-      {error && <p className="mt-3 text-xs font-medium text-red-600">{error}</p>}
+      <LiveRegion>
+        {loading && <p className="sr-only">Querying Testnet RPC…</p>}
+        {error && <p className="mt-3 text-xs font-medium text-red-600">{error}</p>}
+        {walk && !loading && (
+          <p className="sr-only">Walkthrough complete at ledger {walk.latestLedger}.</p>
+        )}
+      </LiveRegion>
 
       {walk && (
         <div className="mt-4 space-y-2.5 rounded-2xl border border-ink-900/10 bg-surface-50 p-4 text-xs">
@@ -922,7 +975,7 @@ function MuxedWalkthroughCard({ defaultHandle }: { defaultHandle: string }) {
               href={walk.explorerRouterUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="font-semibold text-blue-700 hover:underline"
+              className="inline-flex min-h-11 items-center font-semibold text-blue-700 hover:underline"
             >
               Inspect TellaDepositRouter on Stellar Expert ↗
             </a>
@@ -931,7 +984,7 @@ function MuxedWalkthroughCard({ defaultHandle }: { defaultHandle: string }) {
                 href={walk.explorerSmokeTxUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="font-semibold text-blue-700 hover:underline"
+                className="inline-flex min-h-11 items-center font-semibold text-blue-700 hover:underline"
               >
                 RouteRegistered Smoke Tx ({walk.smokeTxHash.slice(0, 8)}…) ↗
               </a>
@@ -964,7 +1017,7 @@ function ContractPill({
           href={href}
           target="_blank"
           rel="noopener noreferrer"
-          className="mt-1 block truncate font-mono text-xs font-semibold text-blue-700 hover:underline"
+          className="-my-1.5 block min-h-11 truncate py-3.5 font-mono text-xs font-semibold text-blue-700 hover:underline"
           title={id}
         >
           {id} ↗

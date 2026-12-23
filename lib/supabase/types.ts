@@ -128,11 +128,35 @@ export interface SendFlowPendingPayload {
   amount?: string;
 }
 
+/**
+ * "Remove this saved contact?", held until the user says yes or no.
+ *
+ * Stored under `kind: "confirm"` like the freeze confirmation, so it needs no
+ * migration: one per user, upserted, short TTL, resolved locally with no
+ * decoder call. `beneficiaryId` is what gets deleted — the label is carried
+ * only for the reply text and to refuse a stale "Yes, remove X" tap that was
+ * drawn for a different contact.
+ */
+export interface DeleteBeneficiaryPendingPayload {
+  action: "delete_beneficiary";
+  beneficiaryId: string;
+  label: string;
+}
+
+/** "What should this contact be called now?", waiting for the new name. */
+export interface RenameBeneficiaryPendingPayload {
+  action: "rename_beneficiary";
+  beneficiaryId: string;
+  label: string;
+}
+
 export type PendingActionPayload =
   | FlowPendingPayload
   | ConfirmPendingPayload
   | SendFlowPendingPayload
-  | BeneficiaryPendingPayload;
+  | BeneficiaryPendingPayload
+  | DeleteBeneficiaryPendingPayload
+  | RenameBeneficiaryPendingPayload;
 
 /**
  * "Want to save this recipient?", held between messages.

@@ -80,6 +80,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   delegated sends to them are refused. While strict mode is on, adding a
   beneficiary or disabling the mode takes effect after at least 24 hours.
   Requires a contract upgrade to take effect on a deployed instance.
+- `/contacts` chat command: lists saved beneficiaries (scoped to the sender,
+  four per page) with `Send to`, `Rename` and `Remove` actions. On Telegram
+  these are inline buttons; on WhatsApp the same commands are typed. Removing a
+  contact asks for an explicit yes first, and a stale button can never delete a
+  different contact. Quick-send starts the normal guided send, so limits, holds
+  and PIN/passkey confirmation are unchanged.
+- `tella-deposit-router`: read-only `get_muxed_summary(muxed_id)` returning the
+  route and virtual balance in one simulation (`MuxedSummary`), and
+  `get_version()` matching `tella-policy`.
+- Unit tests for `lib/auth/rate-limit.ts`: lockout after consecutive failed
+  attempts, clean expiry after the cooldown, and fail-closed behaviour on every
+  database failure mode.
+- `LiveRegion` component and screen-reader announcements for wallet connection,
+  RPC status, copy confirmations and transaction outcomes on `/demo` and
+  `/confirm/[token]`.
 - A refused send now says whether the wallet is still activating or not yet
   set up, and what to do about it.
 - `/status` chat command: network, linked Telegram username, truncated
@@ -124,6 +139,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - The stream worker's RPC pollers back off after a failed poll (2s, 4s, 8s … up to 60s, plus
   random jitter) instead of retrying at the fixed poll interval, and drop back to the normal
   interval after the next healthy poll. Retry logs carry the attempt, the delay and the RPC host only.
+- `recordAuthAttempt` now refuses an attempt when the database reply carries no
+  boolean verdict, instead of passing `allowed: undefined` to the caller.
+- Keyboard focus rings on links and buttons, 44px minimum touch targets, labelled
+  inputs on `/demo`, and Escape-to-close on the mobile navigation menu.
 - **Migrated from Circle's "Arc" chain to Stellar.** The
   `@circle-fin/developer-controlled-wallets` SDK has no Stellar support at
   all (no entry in its blockchain enum, no Stellar account model), so this

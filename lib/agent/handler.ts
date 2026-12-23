@@ -26,6 +26,8 @@ import {
   findBeneficiaryByLabel,
   createBeneficiary,
   listBeneficiaries,
+  deleteBeneficiary,
+  renameBeneficiary,
 } from "@/lib/beneficiaries/repository";
 import { listTransactionsPage } from "@/lib/transactions/repository";
 import { HISTORY_PAGE_SIZE, parseHistoryRequest, renderHistoryPage } from "@/lib/agent/history";
@@ -107,6 +109,7 @@ import {
   beneficiaryProposalPrompt,
   beneficiaryReAskPrompt,
   isBeneficiaryPayload,
+  isContactPayload,
   isValidBeneficiaryLabel,
   readConfirmReply,
 } from "@/lib/agent/beneficiary-flow";
@@ -114,6 +117,11 @@ import {
   hasCommandKeyword,
   isStatusRequest,
 } from "@/lib/agent/detect-command-keyword";
+import {
+  handleContactsCommand,
+  resolveContactPending,
+  type ContactsDeps,
+} from "@/lib/agent/contacts-flow";
 import {
   ABANDONED_REPLY,
   amountPrompt,
@@ -250,7 +258,14 @@ export async function handleIncomingMessage(
   // at all — see lib/agent/confirm-action.ts for why that is not an
   // optimisation but a requirement.
   if (pending?.kind === "confirm") {
-    const resolution = await resolvePendingConfirmation({ user, pending, text });
+    // Two kinds of confirm row share this kind: the freeze question and the
+    // contact remove/rename questions. Each answers only its own.
+    const resolution = isContactPayload(pending.payload)
+      ? await resolveContactPending(
+          { userId: user.id, pending, text },
+          contactsDeps(user, origin),
+        )
+      : await resolvePendingConfirmation({ user, pending, text });
     if (resolution) return resolution;
     // Fell through: the message was not an answer. The row is gone and the
     // message gets handled normally below, rather than being scolded for
@@ -284,6 +299,17 @@ export async function handleIncomingMessage(
   // Read-only, so it sits with /status above the flows.
   const historyPage = parseHistoryRequest(text);
   if (historyPage !== null) return getHistoryReply(user, historyPage);
+
+  // /contacts, and the Send to / Rename / Remove taps under it. Above the
+  // pending flows for the same reason /status is: "Send to Chidi" must not be
+  // read as a recipient name by a half-finished send, and the buttons stay
+  // live however the conversation got here. Returns null for anything that is
+  // not a contacts command, or that names nobody saved.
+  const contactsResult = await handleContactsCommand(
+    { userId: user.id, text, origin, pending },
+    contactsDeps(user, origin),
+  );
+  if (contactsResult) return contactsResult;
 
   // Sits below the kill switch and above the decoder-backed flows. Below,
   // because someone mid-send whose phone has just been taken must reach
@@ -372,7 +398,8 @@ async function handleFlowPendingResponse({
   if (
     isConfirmPayload(pending.payload) ||
     isSendFlowPayload(pending.payload) ||
-    isBeneficiaryPayload(pending.payload)
+    isBeneficiaryPayload(pending.payload) ||
+    isContactPayload(pending.payload)
   ) {
     // Unreachable via the dispatcher, which routes on `kind`. Guarded anyway
     // so a row whose kind and payload disagree cannot be read as a flow.
@@ -710,6 +737,23 @@ function buildConfirmBody(pending: PendingSend): string {
     "",
     "Reply *no* to cancel.",
   ].join("\n");
+}
+
+/**
+ * The real reads and writes behind /contacts. See lib/agent/contacts-flow.ts,
+ * which takes them as a parameter so its tests can run without a database.
+ */
+function contactsDeps(user: tellaUser, origin: MessageProvider): ContactsDeps {
+  return {
+    listBeneficiaries,
+    deleteBeneficiary,
+    renameBeneficiary,
+    setConfirmPending: ({ userId, payload, ttlMinutes }) =>
+      createPending({ userId, kind: "confirm", payload, ttlMinutes }),
+    deletePending,
+    startSend: (label) =>
+      advanceSendFlow({ user, origin, amount: null, recipient: label }),
+  };
 }
 
 function firstName(user: tellaUser): string {
@@ -1113,10 +1157,17 @@ async function handleOnboardedUser({
       return { reply: pickReply(REPLIES.affirm, { name }), choices: QUICK_CHOICES };
     case "CANCEL":
       return cancelMostRecent(user);
-    // No tella equivalent — wallets auto-provision on onboarding, and
-    // there's no "list beneficiaries" feature yet.
-    case "CREATE_WALLET":
     case "LIST_CONTACTS":
+      // The decoder heard "show my contacts" in some other words. Same answer
+      // as typing /contacts.
+      return (
+        (await handleContactsCommand(
+          { userId: user.id, text: "contacts", origin, pending: null },
+          contactsDeps(user, origin),
+        )) ?? { reply: pickReply(REPLIES.unknown, { name }), choices: QUICK_CHOICES }
+      );
+    // No tella equivalent — wallets auto-provision on onboarding.
+    case "CREATE_WALLET":
     case "UNKNOWN":
     default:
       // Help them recover with the quick menu.

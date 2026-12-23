@@ -65,6 +65,18 @@ pub enum DepositOutcome {
     Credited(u64),
 }
 
+/// Everything a frontend or the CLI needs to know about one `muxed_id`,
+/// returned by [`TellaDepositRouter::get_muxed_summary`] in a single simulation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MuxedSummary {
+    /// Registered recipient wallet, or `None` while deposits are credited to
+    /// the virtual balance.
+    pub route: Option<Address>,
+    /// Unclaimed virtual balance in stroops (`0` when there is none).
+    pub virtual_balance: i128,
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -516,6 +528,30 @@ impl TellaDepositRouter {
             .get(&DataKey::TotalVolume)
             .unwrap_or(0)
     }
+
+    /// Read-only: the route and the virtual balance for `muxed_id` in one call,
+    /// so a client pays for one RPC simulation instead of two.
+    ///
+    /// Reads exactly what `get_route` and `get_virtual_balance` read and
+    /// writes nothing, so it needs no auth, works while paused, and cannot
+    /// disagree with them. An unknown `muxed_id` is not an error: it returns
+    /// `{ route: None, virtual_balance: 0 }`, the same as those two do.
+    pub fn get_muxed_summary(env: Env, muxed_id: u64) -> MuxedSummary {
+        MuxedSummary {
+            route: env.storage().persistent().get(&DataKey::Route(muxed_id)),
+            virtual_balance: env
+                .storage()
+                .persistent()
+                .get(&DataKey::VirtualBalance(muxed_id))
+                .unwrap_or(0),
+        }
+    }
+
+    /// Returns the contract protocol version (Protocol 30 v1 = 30).
+    /// Matches `tella-policy`'s `get_version`.
+    pub fn get_version(_env: Env) -> u32 {
+        30
+    }
 }
 
 #[cfg(test)]
@@ -835,6 +871,101 @@ mod test {
                 },
             }])
             .rotate_route(&muxed_id, &attacker);
+    }
+
+    #[test]
+    fn get_muxed_summary_reports_route_and_virtual_balance_in_one_call() {
+        let (_env, client, _admin, _token_id, sender, recipient) = setup();
+        let muxed_id: u64 = 424_242;
+        let target = MuxedAddress::new(client.address.clone(), muxed_id);
+
+        // Unknown id: not an error, just empty.
+        assert_eq!(
+            client.get_muxed_summary(&muxed_id),
+            MuxedSummary {
+                route: None,
+                virtual_balance: 0
+            }
+        );
+
+        // Unrouted deposit accumulates in the virtual balance.
+        client.deposit(&sender, &target, &(12 * USDC));
+        client.deposit(&sender, &target, &(3 * USDC));
+        assert_eq!(
+            client.get_muxed_summary(&muxed_id),
+            MuxedSummary {
+                route: None,
+                virtual_balance: 15 * USDC
+            }
+        );
+
+        // Registering a route shows alongside the still-unclaimed balance.
+        client.register_route(&muxed_id, &recipient);
+        assert_eq!(
+            client.get_muxed_summary(&muxed_id),
+            MuxedSummary {
+                route: Some(recipient.clone()),
+                virtual_balance: 15 * USDC
+            }
+        );
+
+        // Routed deposits go straight through and leave the balance alone.
+        client.deposit(&sender, &target, &(5 * USDC));
+        assert_eq!(client.get_muxed_summary(&muxed_id).virtual_balance, 15 * USDC);
+
+        // Claiming zeroes the balance and keeps the route.
+        client.claim(&recipient, &muxed_id, &recipient);
+        assert_eq!(
+            client.get_muxed_summary(&muxed_id),
+            MuxedSummary {
+                route: Some(recipient),
+                virtual_balance: 0
+            }
+        );
+
+        // Another muxed_id is untouched by all of the above.
+        assert_eq!(
+            client.get_muxed_summary(&(muxed_id + 1)),
+            MuxedSummary {
+                route: None,
+                virtual_balance: 0
+            }
+        );
+    }
+
+    #[test]
+    fn get_muxed_summary_matches_individual_views_and_works_while_paused() {
+        let (_env, client, _admin, _token_id, sender, recipient) = setup();
+        let muxed_id: u64 = 7;
+        let other: u64 = 8;
+        client.register_route(&other, &recipient);
+        client.deposit(
+            &sender,
+            &MuxedAddress::new(client.address.clone(), muxed_id),
+            &(9 * USDC),
+        );
+
+        client.pause();
+        assert!(client.is_paused());
+
+        // A read-only view must not be blocked by the circuit breaker, and
+        // must agree with get_route / get_virtual_balance for every id.
+        for id in [muxed_id, other, 999_u64] {
+            let summary = client.get_muxed_summary(&id);
+            assert_eq!(summary.route, client.get_route(&id));
+            assert_eq!(summary.virtual_balance, client.get_virtual_balance(&id));
+        }
+
+        // Reading mutates nothing, including the volume counter.
+        let volume = client.get_total_volume();
+        client.get_muxed_summary(&muxed_id);
+        assert_eq!(client.get_total_volume(), volume);
+    }
+
+    #[test]
+    fn get_version_reports_protocol_30() {
+        let (_env, client, _admin, _token_id, _sender, _recipient) = setup();
+        assert_eq!(client.get_version(), 30);
     }
 
     mod prop_invariants {

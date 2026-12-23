@@ -5,6 +5,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import type { ReturnTarget } from "@/lib/messaging/return-link";
 import { ExpiredCard } from "./expired-card";
 import { receiptPath, shareReceipt, type ShareOutcome } from "@/lib/confirm/receipt-share";
+import { LiveRegion } from "@/components/ui/live-region";
 import {
   startRegistration,
   startAuthentication,
@@ -207,6 +208,30 @@ export function ConfirmClient({
     return <ExpiredCard />;
   }
 
+  // What a screen reader hears as the page moves between stages. The visible
+  // views swap in and out without moving focus, so nothing here would be
+  // spoken otherwise — the PIN is being checked, the send went out, it was
+  // queued, it failed. Kept out of the per-second countdown on purpose: that
+  // text changes every tick and would be read out every tick. Instead one
+  // warning is raised once, when the link drops under a minute.
+  const expiringSoon =
+    remainingSecs !== null &&
+    remainingSecs > 0 &&
+    remainingSecs <= 60 &&
+    (effectiveStage.kind === "choose" || effectiveStage.kind === "pin");
+  const srStatus =
+    effectiveStage.kind === "working"
+      ? effectiveStage.label
+      : effectiveStage.kind === "success"
+        ? `Sent. Reference ${effectiveStage.reference}.`
+        : effectiveStage.kind === "queued"
+          ? `Queued. ${effectiveStage.message}`
+          : effectiveStage.kind === "error"
+            ? `Error. ${effectiveStage.message}`
+            : expiringSoon
+              ? "This confirmation link expires in under a minute."
+              : "";
+
   const formattedCountdown =
     remainingSecs !== null
       ? `${Math.floor(remainingSecs / 60)}:${String(remainingSecs % 60).padStart(2, "0")}`
@@ -219,6 +244,8 @@ export function ConfirmClient({
       transition={{ duration: 0.6, ease: EASE }}
       className="overflow-hidden rounded-[28px] border border-ink-200/70 bg-surface-0 shadow-card"
     >
+      <LiveRegion className="sr-only">{srStatus}</LiveRegion>
+
       {/* Amount + recipient */}
       <div className="px-7 pt-8 pb-7">
         <div className="flex items-center justify-between gap-2 text-[11px] font-medium uppercase tracking-[0.2em] text-ink-400">
@@ -228,6 +255,8 @@ export function ConfirmClient({
           </div>
           {formattedCountdown && (stage.kind === "choose" || stage.kind === "pin") && (
             <span
+              role="timer"
+              aria-live="off"
               className={`font-mono normal-case tracking-normal text-xs ${
                 remainingSecs !== null && remainingSecs <= 60
                   ? "text-amber-600 font-semibold"
@@ -361,7 +390,7 @@ function ChooseView({
           onBiometric();
         }}
         disabled={clicked}
-        className="group flex w-full items-center justify-center gap-2.5 rounded-2xl bg-accent-500 px-6 py-4 text-base font-medium text-white shadow-accent transition-all hover:bg-accent-600 active:scale-[0.98] disabled:opacity-60"
+        className="group flex min-h-11 w-full items-center justify-center gap-2.5 rounded-2xl bg-accent-500 px-6 py-4 text-base font-medium text-white shadow-accent transition-all hover:bg-accent-600 active:scale-[0.98] disabled:opacity-60"
       >
         <FingerprintIcon className="h-5 w-5" />
         {hasPasskey ? "Confirm with biometrics" : "Set up & confirm"}
@@ -371,7 +400,7 @@ function ChooseView({
         <button
           onClick={onUsePin}
           disabled={clicked}
-          className="w-full rounded-2xl px-6 py-3 text-sm font-medium text-ink-500 transition-colors hover:text-ink-900 disabled:opacity-60"
+          className="min-h-11 w-full rounded-2xl px-6 py-3 text-sm font-medium text-ink-500 transition-colors hover:text-ink-900 disabled:opacity-60"
         >
           Use a PIN instead
         </button>
@@ -499,6 +528,8 @@ function PinForm({
           onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))}
           maxLength={8}
           disabled={busy}
+          aria-label={isSetup ? "Choose a PIN, 4 to 8 digits" : "PIN"}
+          aria-invalid={validationMessage !== null}
           className="w-full rounded-2xl border border-ink-200 bg-surface-0 px-4 py-3.5 text-center text-2xl tracking-[0.3em] text-ink-900 outline-none transition focus:border-accent-500 focus:ring-4 focus:ring-accent-100 disabled:opacity-60"
           placeholder="••••"
           autoFocus
@@ -512,18 +543,22 @@ function PinForm({
             onChange={(e) => setPin2(e.target.value.replace(/\D/g, ""))}
             maxLength={8}
             disabled={busy}
+            aria-label="Re-enter your PIN"
+            aria-invalid={validationMessage !== null}
             className="w-full rounded-2xl border border-ink-200 bg-surface-0 px-4 py-3.5 text-center text-2xl tracking-[0.3em] text-ink-900 outline-none transition focus:border-accent-500 focus:ring-4 focus:ring-accent-100 disabled:opacity-60"
             placeholder="Re-enter"
           />
         )}
-        {validationMessage && (
-          <p className="text-center text-sm text-red-500">{validationMessage}</p>
-        )}
+        <LiveRegion>
+          {validationMessage && (
+            <p className="text-center text-sm text-red-500">{validationMessage}</p>
+          )}
+        </LiveRegion>
       </motion.div>
       <button
         type="submit"
         disabled={busy}
-        className="w-full rounded-2xl bg-accent-500 px-6 py-4 text-base font-medium text-white shadow-accent transition-all hover:bg-accent-600 active:scale-[0.98] disabled:opacity-60"
+        className="min-h-11 w-full rounded-2xl bg-accent-500 px-6 py-4 text-base font-medium text-white shadow-accent transition-all hover:bg-accent-600 active:scale-[0.98] disabled:opacity-60"
       >
         {busy ? "Working…" : isSetup ? "Save PIN & send" : "Confirm send"}
       </button>
@@ -531,7 +566,7 @@ function PinForm({
         <button
           type="button"
           onClick={onUseBiometric}
-          className="flex w-full items-center justify-center gap-2 rounded-2xl px-6 py-3 text-sm font-medium text-ink-500 transition-colors hover:text-ink-900"
+          className="flex min-h-11 w-full items-center justify-center gap-2 rounded-2xl px-6 py-3 text-sm font-medium text-ink-500 transition-colors hover:text-ink-900"
         >
           <FingerprintIcon className="h-4 w-4" />
           Use Face ID / fingerprint instead
@@ -639,7 +674,7 @@ function SuccessView({
       {url && (
         <a
           href={url}
-          className="mt-4 inline-flex items-center justify-center gap-2 rounded-2xl bg-ink-900 px-6 py-3 text-sm font-medium text-surface-50 transition-transform active:scale-[0.98]"
+          className="mt-4 inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl bg-ink-900 px-6 py-3 text-sm font-medium text-surface-50 transition-transform active:scale-[0.98]"
         >
           Back to {label}
           <ArrowIcon className="h-4 w-4" />
@@ -689,7 +724,7 @@ function QueuedView({
       {url && (
         <a
           href={url}
-          className="mt-6 inline-flex items-center justify-center gap-2 rounded-2xl bg-ink-900 px-6 py-3 text-sm font-medium text-surface-50 transition-transform active:scale-[0.98]"
+          className="mt-6 inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl bg-ink-900 px-6 py-3 text-sm font-medium text-surface-50 transition-transform active:scale-[0.98]"
         >
           Back to {label}
           <ArrowIcon className="h-4 w-4" />
@@ -739,7 +774,7 @@ function ErrorView({
       </p>
       <button
         onClick={onRetry}
-        className="mt-6 w-full rounded-2xl border border-ink-200 px-6 py-3.5 text-sm font-medium text-ink-900 transition-colors hover:bg-surface-100 active:scale-[0.98]"
+        className="mt-6 min-h-11 w-full rounded-2xl border border-ink-200 px-6 py-3.5 text-sm font-medium text-ink-900 transition-colors hover:bg-surface-100 active:scale-[0.98]"
       >
         Try again
       </button>
@@ -768,6 +803,7 @@ function Avatar({ label }: { label: string }) {
 function Spinner({ small }: { small?: boolean }) {
   return (
     <span
+      aria-hidden="true"
       className={
         small
           ? "h-3.5 w-3.5 animate-spin rounded-full border-2 border-ink-300 border-t-accent-500"
