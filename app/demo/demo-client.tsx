@@ -12,6 +12,7 @@ import {
   type WalletOption,
 } from "@/lib/wallet/wallets-kit";
 import { DelegatePolicyPanel } from "@/app/demo/delegate-policy-panel";
+import { DepositQr } from "@/components/demo/deposit-qr";
 
 const EMPTY_WALLETS: WalletOption[] = [];
 let cachedClientWallets: WalletOption[] | null = null;
@@ -366,9 +367,12 @@ export function DemoClient({
                     {copiedField === "muxed" ? "Copied ✓" : "Copy W..."}
                   </button>
                 </div>
-                <p className="mt-2 break-all font-mono text-xs font-semibold text-ink-900 sm:text-sm">
-                  {result.muxedDeposit.muxedAddress}
-                </p>
+                <div className="mt-3 flex flex-col items-center gap-3 sm:flex-row sm:items-start">
+                  <DepositQr address={result.muxedDeposit.muxedAddress} />
+                  <p className="break-all font-mono text-xs font-semibold text-ink-900 sm:text-sm">
+                    {result.muxedDeposit.muxedAddress}
+                  </p>
+                </div>
                 <div className="mt-3 grid gap-2 text-xs text-ink-700 sm:grid-cols-2">
                   <div>
                     <span className="text-ink-500">Handle:</span>{" "}
