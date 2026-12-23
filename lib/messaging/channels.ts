@@ -162,16 +162,74 @@ export async function markChannelUnverified(id: string): Promise<void> {
   }
 }
 
-/** Remove a link. The user must always keep at least one way back in. */
+/**
+ * A channel that can still reach the user. An unverified row (a blocked bot,
+ * see markChannelUnverified) is not a way back in, so it never counts toward
+ * the minimum below.
+ */
+export function isActiveChannel(channel: UserChannel): boolean {
+  return channel.verified_at !== null;
+}
+
+/** Unlinking needs this many active channels, so at least one always remains. */
+export const MIN_ACTIVE_CHANNELS_TO_UNLINK = 2;
+
+export type UnlinkRefusal = "not_linked" | "ambiguous" | "last_channel";
+
+export type UnlinkPlan =
+  | { ok: true; channel: UserChannel; promote: UserChannel | null }
+  | { ok: false; reason: UnlinkRefusal };
+
+/**
+ * Decide whether a channel may be unlinked, without touching the database.
+ *
+ * - The target is picked by row id, or by provider when the user names one
+ *   ("telegram"); two channels on the same provider are ambiguous.
+ * - The user must have at least two ACTIVE channels (#81), so removing one can
+ *   never lock them out.
+ * - Removing the primary promotes the oldest remaining active channel, so
+ *   conversational replies always have somewhere to go.
+ */
+export function planUnlink(
+  channels: UserChannel[],
+  target: { id?: string; provider?: MessageProvider },
+): UnlinkPlan {
+  const matches = channels.filter((c) =>
+    target.id ? c.id === target.id : c.provider === target.provider,
+  );
+  if (matches.length === 0) return { ok: false, reason: "not_linked" };
+  if (matches.length > 1) return { ok: false, reason: "ambiguous" };
+
+  const channel = matches[0];
+  const active = channels.filter(isActiveChannel);
+  if (active.length < MIN_ACTIVE_CHANNELS_TO_UNLINK) {
+    return { ok: false, reason: "last_channel" };
+  }
+
+  const promote = channel.is_primary
+    ? (active
+        .filter((c) => c.id !== channel.id)
+        .sort((a, b) => a.created_at.localeCompare(b.created_at))[0] ?? null)
+    : null;
+  return { ok: true, channel, promote };
+}
+
+/**
+ * Remove a link. The user must always keep at least one way back in.
+ *
+ * Re-checks the rule against fresh rows at the moment of deletion, so a
+ * confirmation link minted while two channels were active cannot remove the
+ * last one if the other has since been unlinked or gone unverified.
+ */
 export async function unlinkChannel({
   userId,
   id,
 }: {
   userId: string;
   id: string;
-}): Promise<boolean> {
-  const channels = await listChannels(userId);
-  if (channels.length <= 1) return false;
+}): Promise<UnlinkPlan> {
+  const plan = planUnlink(await listChannels(userId), { id });
+  if (!plan.ok) return plan;
 
   const supabase = getSupabaseAdmin();
   const { error } = await supabase
@@ -181,5 +239,20 @@ export async function unlinkChannel({
     .eq("user_id", userId);
 
   if (error) throw new Error(`unlinkChannel failed: ${error.message}`);
-  return true;
+
+  if (plan.promote) {
+    const { error: promoteError } = await supabase
+      .from("tella_user_channel")
+      .update({ is_primary: true })
+      .eq("id", plan.promote.id)
+      .eq("user_id", userId);
+    if (promoteError) {
+      // The link is already gone; replies fall back to the remaining channels.
+      console.error("[channels] promoting new primary failed", {
+        id: plan.promote.id,
+        error: promoteError.message,
+      });
+    }
+  }
+  return plan;
 }

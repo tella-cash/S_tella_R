@@ -34,6 +34,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `/history` shows your last 5 USDC transactions (direction, amount,
   counterparty, time and a Stellar Expert link), with a "History page N"
   button to page back through older ones.
+- `/unlink telegram` or `/unlink whatsapp` detaches a secondary messaging
+  channel. It needs at least two active (verified) channels, so a user can
+  never lock themselves out, and the removal only happens after a PIN or
+  passkey on a single-use `/security/unlink/[token]` page. Removing the
+  primary promotes the oldest remaining active channel, and both the remaining
+  channels and the removed chat are told. Needs `migrations/0032_unlink_channel_token.sql`.
 - A refused send now says whether the wallet is still activating or not yet
   set up, and what to do about it.
 - `/status` chat command: network, linked Telegram username, truncated

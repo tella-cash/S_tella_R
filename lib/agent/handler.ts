@@ -31,7 +31,15 @@ import { listTransactionsPage } from "@/lib/transactions/repository";
 import { HISTORY_PAGE_SIZE, parseHistoryRequest, renderHistoryPage } from "@/lib/agent/history";
 import { getWalletBalances } from "@/lib/wallet/stellar";
 import { explorerTxUrl, isMainnet, stellarNetwork } from "@/lib/wallet/network";
-import { listChannels } from "@/lib/messaging/channels";
+import { listChannels, planUnlink } from "@/lib/messaging/channels";
+import {
+  UNLINK_USAGE,
+  buildUnlinkUrl,
+  parseUnlinkRequest,
+  unlinkConfirmReply,
+  unlinkRefusalReply,
+  type UnlinkRequest,
+} from "@/lib/agent/unlink";
 import { userHasCredential } from "@/lib/webauthn/repository";
 import { getUsdToNgnRate, usdToNgn } from "@/lib/fx/naira";
 import { checkSendLimits, formatLimitFailure } from "@/lib/sends/limits";
@@ -248,6 +256,11 @@ export async function handleIncomingMessage(
   if (isUnfreezeRequest(command)) return handleUnfreezeRequest(user, origin);
 
   if (isTelegramLinkRequest(command)) return handleTelegramLinkRequest(user, origin);
+
+  // `/unlink <channel>` (#81). Read-only here: it checks the rule and sends a
+  // confirmation link; nothing is removed until a PIN or passkey on that page.
+  const unlinkRequest = parseUnlinkRequest(command);
+  if (unlinkRequest) return handleUnlinkRequest(user, origin, unlinkRequest);
 
   if (isGoogleLinkRequest(command)) return handleGoogleLinkRequest(user, origin);
 
@@ -2144,6 +2157,34 @@ function isTelegramLinkRequest(text: string): boolean {
  * A user with no factor yet is pointed at setting one up first, which is the
  * same funnel the enrollment prompt uses rather than a dead end.
  */
+async function handleUnlinkRequest(
+  user: tellaUser,
+  origin: MessageProvider,
+  request: UnlinkRequest,
+): Promise<HandlerResult> {
+  if (request.kind === "usage") return { reply: UNLINK_USAGE };
+
+  const plan = planUnlink(await listChannels(user.id), { provider: request.provider });
+  if (!plan.ok) return { reply: unlinkRefusalReply(plan.reason, request.provider) };
+
+  if ((await factorCount(user)) === 0) {
+    return {
+      reply: [
+        `Unlinking a channel needs Face ID or a PIN to confirm, ${firstName(user)}, and this account has neither yet.`,
+        "",
+        "Start a send and you'll be asked to set one up — it takes about ten seconds. Then say */unlink* again.",
+      ].join("\n"),
+    };
+  }
+
+  const token = await createResetToken(user.id, "unlink_channel", origin, undefined, {
+    channelId: plan.channel.id,
+  });
+  return {
+    reply: unlinkConfirmReply(plan.channel, buildUnlinkUrl(token.id), plan.channel.provider === origin),
+  };
+}
+
 async function handleTelegramLinkRequest(
   user: tellaUser,
   origin: MessageProvider,

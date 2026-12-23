@@ -18,7 +18,8 @@ export type SecurityTokenKind =
   | "link_google"
   | "unfreeze"
   | "wallet_export"
-  | "wallet_import";
+  | "wallet_import"
+  | "unlink_channel";
 
 const TTL_MINUTES = 10;
 
@@ -37,7 +38,7 @@ export interface SecurityToken {
    * assuming WhatsApp. Nullable, because rows minted before this existed
    * have no payload and a ten-minute TTL makes that brief.
    */
-  payload: { origin?: MessageProvider } | null;
+  payload: { origin?: MessageProvider; channelId?: string } | null;
 }
 
 export interface ResetContext {
@@ -50,6 +51,7 @@ export async function createResetToken(
   kind: SecurityTokenKind = "pin_reset",
   origin?: MessageProvider,
   ttlMinutes: number = TTL_MINUTES,
+  extraPayload?: Record<string, unknown>,
 ): Promise<SecurityToken> {
   const supabase = getSupabaseAdmin();
   const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
@@ -60,7 +62,9 @@ export async function createResetToken(
       user_id: userId,
       kind,
       expires_at: expiresAt,
-      ...(origin ? { payload: { origin } } : {}),
+      ...(origin || extraPayload
+        ? { payload: { ...(extraPayload ?? {}), ...(origin ? { origin } : {}) } }
+        : {}),
     })
     .select()
     .single();
