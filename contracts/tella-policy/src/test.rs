@@ -828,6 +828,181 @@ fn fork_rehearsal_from_testnet_ledger_snapshot() {
     );
 }
 
+/// Sets a 10 USDC hold threshold and creates `count` 10 USDC holds.
+fn create_holds(
+    env: &Env,
+    client: &TellaPolicyContractClient,
+    owner: &Address,
+    recipient: &Address,
+    count: u32,
+) -> Vec<u64> {
+    client.set_policy(owner, &0, &0, &100_000_000, &86_400, &None);
+    let mut ids = Vec::new(env);
+    for _ in 0..count {
+        match client.send_or_hold(owner, recipient, &100_000_000) {
+            SendResult::Held(id) => ids.push_back(id),
+            other => panic!("expected a hold, got {:?}", other),
+        }
+    }
+    ids
+}
+
+#[test]
+fn batch_cancel_refunds_ten_holds_while_frozen_and_paused_with_outer_auth() {
+    let (env, _, owner, recipient, _, _, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+    let start = token.balance(&owner);
+
+    let ids = create_holds(&env, &client, &owner, &recipient, 10);
+    assert_eq!(client.get_owner_holds(&owner), ids);
+    client.freeze(&owner, &owner);
+    client.pause();
+
+    assert_eq!(
+        client.batch_cancel_expired_holds(&owner, &ids),
+        1_000_000_000
+    );
+    assert_eq!(
+        env.auths(),
+        std::vec![(
+            owner.clone(),
+            AuthorizedInvocation {
+                function: AuthorizedFunction::Contract((
+                    contract_id.clone(),
+                    Symbol::new(&env, "batch_cancel_expired_holds"),
+                    (&owner, ids.clone()).into_val(&env),
+                )),
+                sub_invocations: std::vec![],
+            },
+        )]
+    );
+    let events = env.events().all().filter_by_contract(&contract_id);
+    assert_eq!(events.events().len(), 10);
+
+    assert_eq!(token.balance(&owner), start);
+    assert_eq!(token.balance(&contract_id), 0);
+    assert_eq!(token.balance(&recipient), 0);
+    assert!(client.get_owner_holds(&owner).is_empty());
+    for id in ids.iter() {
+        assert_eq!(client.get_hold(&id).status, HoldStatus::Cancelled);
+    }
+}
+
+#[test]
+fn batch_cancel_rejects_bad_batches_without_changing_state() {
+    let (env, _, owner, recipient, _, stranger, token_id, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+
+    let ids = create_holds(&env, &client, &owner, &recipient, 11);
+    let first = ids.get_unchecked(0);
+    let escrowed = token.balance(&contract_id);
+
+    assert_eq!(
+        client.try_batch_cancel_expired_holds(&owner, &Vec::new(&env)),
+        Err(Ok(Error::InvalidBatch))
+    );
+    assert_eq!(
+        client.try_batch_cancel_expired_holds(&owner, &ids),
+        Err(Ok(Error::InvalidBatch))
+    );
+    assert_eq!(
+        client.try_batch_cancel_expired_holds(&owner, &soroban_sdk::vec![&env, first, 999]),
+        Err(Ok(Error::HoldNotFound))
+    );
+    assert_eq!(
+        client.try_batch_cancel_expired_holds(&owner, &soroban_sdk::vec![&env, first, first]),
+        Err(Ok(Error::HoldNotActive))
+    );
+    assert_eq!(
+        client.try_batch_cancel_expired_holds(&stranger, &soroban_sdk::vec![&env, first]),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    // All-or-nothing: the valid first id was not cancelled by any failed call.
+    assert_eq!(client.get_hold(&first).status, HoldStatus::Holding);
+    assert_eq!(client.get_owner_holds(&owner), ids);
+    assert_eq!(token.balance(&contract_id), escrowed);
+}
+
+#[test]
+fn owner_hold_index_tracks_cancel_and_release() {
+    let (env, _, owner, recipient, _, _, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+
+    let ids = create_holds(&env, &client, &owner, &recipient, 3);
+    client.cancel_hold(&owner, &ids.get_unchecked(1));
+    assert_eq!(
+        client.get_owner_holds(&owner),
+        soroban_sdk::vec![&env, ids.get_unchecked(0), ids.get_unchecked(2)]
+    );
+
+    env.ledger().set_timestamp(1_700_000_000 + 86_400);
+    client.release_hold(&ids.get_unchecked(0));
+    assert_eq!(
+        client.get_owner_holds(&owner),
+        soroban_sdk::vec![&env, ids.get_unchecked(2)]
+    );
+
+    // A matured but unreleased hold can still be batch cancelled.
+    client.batch_cancel_expired_holds(&owner, &client.get_owner_holds(&owner));
+    assert!(client.get_owner_holds(&owner).is_empty());
+}
+
+#[test]
+fn holds_created_before_the_index_stay_cancellable_and_releasable() {
+    let (env, _, owner, recipient, _, _, _, contract_id) = setup_env();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+
+    let ids = create_holds(&env, &client, &owner, &recipient, 3);
+    // State as left by the previous contract version after an upgrade.
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::OwnerHolds(owner.clone()));
+    });
+
+    client.cancel_hold(&owner, &ids.get_unchecked(0));
+    client.batch_cancel_expired_holds(&owner, &soroban_sdk::vec![&env, ids.get_unchecked(1)]);
+    env.ledger().set_timestamp(1_700_000_000 + 86_400);
+    client.release_hold(&ids.get_unchecked(2));
+    assert!(client.get_owner_holds(&owner).is_empty());
+}
+
+#[test]
+fn active_hold_cap_refuses_new_holds_without_consuming_daily_spend() {
+    let (env, _, owner, recipient, _, _, token_id, contract_id) = setup_env();
+    env.cost_estimate().disable_resource_limits();
+    env.cost_estimate().budget().reset_unlimited();
+    let client = TellaPolicyContractClient::new(&env, &contract_id);
+    let token = TokenClient::new(&env, &token_id);
+
+    let ids = create_holds(&env, &client, &owner, &recipient, 100);
+    let spent = client.get_daily_spend(&owner).spent;
+    let balance = token.balance(&owner);
+
+    assert_eq!(
+        client.try_send_or_hold(&owner, &recipient, &100_000_000),
+        Err(Ok(Error::TooManyActiveHolds))
+    );
+    assert_eq!(
+        client.try_simulate_send(&owner, &100_000_000),
+        Err(Ok(Error::TooManyActiveHolds))
+    );
+    assert_eq!(client.get_daily_spend(&owner).spent, spent);
+    assert_eq!(token.balance(&owner), balance);
+
+    // Immediate sends are unaffected, and cancelling frees a slot.
+    assert_eq!(
+        client.send_or_hold(&owner, &recipient, &1),
+        SendResult::Executed
+    );
+    client.cancel_hold(&owner, &ids.get_unchecked(0));
+    client.send_or_hold(&owner, &recipient, &100_000_000);
+    assert_eq!(client.get_owner_holds(&owner).len(), 100);
+}
+
 mod prop_invariants {
     use super::*;
     use proptest::prelude::*;
