@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@simplewebauthn/browser": "^13.3.0",
-    "@simplewebauthn/server": "^13.3.3",
+    "@simplewebauthn/server": "^14.2.1",
     "@stellar/stellar-sdk": "^17.5.0",
     "@supabase/supabase-js": "^2.105.1",
     "framer-motion": "^12.38.0",
