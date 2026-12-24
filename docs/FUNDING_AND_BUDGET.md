@@ -24,7 +24,38 @@ Rapid parallel issue resolution also introduced predictable integration drift �
 
 ---
 
-## 2. Monthly $200 Budget Breakdown
+## 2. Spend So Far (Self-Funded to Date)
+
+Every on-chain Mainnet transaction below was verified directly via Stellar Mainnet Horizon (`https://horizon.stellar.org`):
+
+| Expense Item | Verified Amount | Reference / Status |
+| :--- | :---: | :--- |
+| **Mainnet `tella-policy` WASM upload** | **17.7270527 XLM** | Tx `34ebe108…0feea` |
+| **Mainnet `tella-policy` deploy** | **0.0551928 XLM** | Tx `b5dd323a…2f2d2` |
+| **Mainnet smoke test** | **0.0612798 XLM** | Tx `b1741135…c3910` |
+| **Live sponsored user account** | **0.0000400 XLM** | Tx `8a6435ed…c2fd7` (+ base reserves locked) |
+| **Live USDC deposit** | **0.0000100 XLM** | Tx `4df895f2…f442f` |
+| **Live policy send** | **0.0365353 XLM** | Tx `8a57b146…6520` |
+| **Subtotal — Verified Mainnet Tx Fees** | **17.8801106 XLM** | `178,801,106 stroops` total fee charged |
+| **Off-chain infrastructure (Vercel, Supabase, Fly.io, Validation Cloud RPC, bot/WhatsApp setup)** | Self-funded | Exact USD totals to be filled in from maintainer billing receipts |
+
+**Current Mainnet Wallet Balances (verified on Horizon):**
+- **Admin wallet** (`GCO56Q2P4BQVOKG7K2FNDQBSEQBMWVP4652SDBQHBEYACHTHPYBHOZQQ`): **1.5000000 XLM** remaining (`0` USDC) — too low to fund Protocol 30 contract upgrades and new user onboarding reserves without replenishment.
+- **Verified live user wallet** (`GC3FNZPBFMOPMQSVREPP7IDAUYTTRW2RZNWI7VZO7ANW33OG5P2STLAQ`): **0.9634647 XLM**.
+
+---
+
+## 3. Next Phase: Scaling User Onboarding
+
+With the platform's core engineering shipped and verified (**108 merged PRs**, **130 closed issues**, **4/4 CI checks green**), **the next phase of our plan is onboarding many real users onto Stellar Mainnet USDC**:
+
+- **Zero-XLM Frictionless Onboarding:** Every new user gets a sponsored Stellar Mainnet account with an automatic USDC trustline via chat, removing the #1 barrier for non-crypto users.
+- **Dual-Channel Distribution:** Pairing live Telegram (`@TellaStellarBot`) with production Meta WhatsApp Business Cloud API (including the merged WhatsApp Flows send composer `#257`) to reach mainstream mobile users.
+- **Growth & Retention Loop:** Using social media demos, community campaigns, and guided onboarding to convert viewers into repeat USDC senders — tracked transparently through `/admin` analytics (`tella_admin_daily_series`).
+
+---
+
+## 4. Monthly $200 Budget Breakdown
 
 | Line Item | Monthly USD | % | What It Directly Pays For | Public Verification |
 | :--- | :---: | :---: | :--- | :--- |
@@ -35,7 +66,7 @@ Rapid parallel issue resolution also introduced predictable integration drift �
 
 ---
 
-## 3. Why This Allocation Unblocks the Roadmap
+## 5. Why This Allocation Unblocks the Roadmap
 
 1. **Sponsor Wallet ($80/mo) → Removes Mainnet Onboarding Bottlenecks**  
    Every new Telegram or WhatsApp user receives a real Stellar Mainnet account with an active USDC trustline without buying XLM first. Without ongoing sponsor funding, onboarding stalls and Protocol 30 Mainnet deployments/TTL renewals cannot run continuously.
@@ -46,7 +77,7 @@ Rapid parallel issue resolution also introduced predictable integration drift �
 
 ---
 
-## 4. Roadmap Milestones Funded by This Grant
+## 6. Roadmap Milestones Funded by This Grant
 
 ### Month 1 — Stabilization & Protocol 30 Mainnet Cutover
 - Resolve the audit items in [`docs/POST_MERGE_ALIGNMENT_AUDIT.md`](POST_MERGE_ALIGNMENT_AUDIT.md):
@@ -67,7 +98,7 @@ Rapid parallel issue resolution also introduced predictable integration drift �
 
 ---
 
-## 5. Monthly Success Metrics & Reporting
+## 7. Monthly Success Metrics & Reporting
 
 | Metric | Target (per 30 days) | Source of Truth |
 | :--- | :---: | :--- |
@@ -79,7 +110,7 @@ Rapid parallel issue resolution also introduced predictable integration drift �
 
 ---
 
-## 6. Related Repository Documents
+## 8. Related Repository Documents
 
 - [`FUNDING.md`](../FUNDING.md) — Root funding summary
 - [`docs/POST_MERGE_ALIGNMENT_AUDIT.md`](POST_MERGE_ALIGNMENT_AUDIT.md) — Full audit of all 108 merged PRs vs. roadmap

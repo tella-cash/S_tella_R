@@ -15,6 +15,16 @@ To sustain live Mainnet infrastructure, keep the codebase tightly aligned with t
 | **Social Media & Community Growth** | **$50** | 25% | Demo videos, release announcements, Drips Wave contributor onboarding, and community outreach to drive real wallet usage and retention. |
 | **Total** | **$200** | **100%** | |
 
+## Verified Spend to Date (On-Chain Mainnet)
+
+- **Mainnet contract & live flow fees already paid:** **17.8801106 XLM** across 6 verified transactions (WASM upload, `tella-policy` deploy, smoke test, sponsored account activation, USDC deposit, and policy send).
+- **Remaining Mainnet admin wallet balance:** **1.5000000 XLM** (`GCO56Q2P…OZQQ`) — nearly depleted and needs replenishment before onboarding more users.
+- **Off-chain infrastructure (Vercel, Supabase, Fly.io, Validation Cloud RPC, messaging setup):** self-funded to date (exact USD receipts maintained off-repo unless added to [`docs/FUNDING_AND_BUDGET.md`](docs/FUNDING_AND_BUDGET.md)).
+
+## Next Phase: Onboarding Users at Scale
+
+With the core engineering complete (**108 merged PRs**, **130 closed issues**, **4/4 CI green**), the next phase is **mass user onboarding** — bringing real users onto Stellar Mainnet USDC through Telegram (`@TellaStellarBot`) and WhatsApp Cloud API with zero-XLM sponsored accounts, supported by active social media demos and outreach.
+
 ## Full Details & Post-Merge Roadmap Alignment
 
 - **Full Grant Proposal, KPIs & Verification:** [`docs/FUNDING_AND_BUDGET.md`](docs/FUNDING_AND_BUDGET.md)
